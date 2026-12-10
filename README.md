@@ -20,13 +20,13 @@
 | Tauri | passes | passes |
 | SwiftUI, through the C interface | passes | not applicable |
 
-"Passes" means the scripted checks (see below), 39 of them. They show a card,
+"Passes" means the scripted checks (see below), 41 of them. They show a card,
 resize and move the host, click an answer, show a card from another thread,
-make one listener panic on purpose, then take the host through full size and
-minimise. After each step they confirm that the card is still pinned to the
-bottom-right corner and that keyboard focus never left the host. The last 13
-leave the asking to rules: a card that waits for its event and its delay,
-quiet, asking once, and the gap between cards.
+and make one listener panic on purpose. Then they leave the asking to rules:
+a card that waits for its event and its delay, quiet, asking once, and the gap
+between cards. Last, they take the host through full size and minimise. After
+each step they confirm that the card is still pinned to the bottom-right
+corner and that keyboard focus never left the host.
 
 The macOS results are from a developer machine. The Windows results are from
 a hosted CI runner (one small screen at 100% scale), where the script clicks
@@ -80,6 +80,10 @@ bear.show(Survey::choice(
 `attach` has to run on the UI thread, because that is the only place a window
 handle is valid. The handle it returns can be cloned, stored anywhere and
 used from any thread.
+
+The listener hears three things: `Shown` when a card goes up, then `Answered`
+or `Dismissed` if the person does either. It is never called from inside your
+own call to `show`.
 
 ## Letting it pick the moment
 
@@ -176,11 +180,27 @@ bear.add_sink(
 
 For Supabase, run [`supabase/setup.sql`](supabase/setup.sql) in the project's
 SQL editor first. It creates the `pollbear_responses` table and makes it
-insert-only for the publishable key.
+insert-only for the publishable key. It is safe to run again, and worth doing
+after updating PollBear: it brings an older table up to date.
 
-- **Offline is fine.** Each answer is written to a small queue on disk and
-  sent from a background thread. One given offline, or just before the app
-  quits, goes out the next time there is a connection.
+One row arrives each time a card is shown, answered or closed, so the table
+can tell you how a survey is doing:
+
+```sql
+select survey_id,
+       count(*) filter (where outcome = 'shown')     as shown,
+       count(*) filter (where outcome = 'answered')  as answered,
+       count(*) filter (where outcome = 'dismissed') as dismissed
+from pollbear_responses
+group by survey_id;
+```
+
+Shown, minus answered and dismissed, is how often a card was ignored, or
+taken away by the app before anyone got to it.
+
+- **Offline is fine.** Each row is written to a small queue on disk and
+  sent from a background thread. An answer given offline, or just before the
+  app quits, goes out the next time there is a connection.
 - **The key is safe to ship.** Anyone can read a key out of a desktop app, so
   the table accepts new rows from it and nothing else: no reading, changing
   or deleting.
@@ -189,7 +209,7 @@ insert-only for the publishable key.
   certificates apply.
 - **What is sent:** the survey and question ids, the choice, the time, your
   app's id and version, the platform, and a random install id made on first
-  run. Dismissals are sent too, so you can see how often a card is waved away.
+  run. That is the whole row.
 
 One limit to know about: because the key is public, anyone who extracts it
 can add junk rows. The table's constraints reject malformed ones, but
@@ -216,4 +236,4 @@ pointer.
 | `crates/pollbear` | The library: the card's behaviour and look (shared), the two native panels, when to ask (rules and what is remembered), sending answers (`http` feature), the self-test |
 | `crates/pollbear-ffi` | C interface (`include/pollbear.h`) for Swift, C++ and others |
 | `hosts/` | One small app per toolkit, each showing the same card |
-| `supabase/setup.sql` | The table answers go to, for your own Supabase project |
+| `supabase/setup.sql` | The table the rows go to, for your own Supabase project |

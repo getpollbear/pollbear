@@ -11,14 +11,15 @@
 //! # }
 //! ```
 //!
-//! Every answer and dismissal is written to a small queue on disk first and
-//! sent from a background thread, so nothing here ever blocks the UI. An
-//! answer given offline, or just before the app quits, is sent the next time
-//! there is a connection. Sending uses the operating system's own networking
-//! (`NSURLSession`, WinHTTP), so the machine's proxy settings and
-//! certificates apply.
+//! One row is sent each time a card is shown, answered or dismissed, so the
+//! rows also say how often a card is ignored. Every row is written to a
+//! small queue on disk first and sent from a background thread, so nothing
+//! here ever blocks the UI. An answer given offline, or just before the app
+//! quits, is sent the next time there is a connection. Sending uses the
+//! operating system's own networking (`NSURLSession`, WinHTTP), so the
+//! machine's proxy settings and certificates apply.
 //!
-//! Each row carries a random id chosen in the app, so an answer that is sent
+//! Each row carries a random id chosen in the app, so a row that is sent
 //! twice is stored once. The only thing identifying the sender is a random
 //! install id, made the first time the app runs and tied to nothing else.
 
@@ -63,12 +64,14 @@ use crate::survey::{Event, Sink};
 /// The Supabase table answers go to unless [`Builder::table`] says otherwise.
 pub const DEFAULT_TABLE: &str = "pollbear_responses";
 
-/// Send every answer as a JSON `POST` to `url`.
+/// Send a row as a JSON `POST` to `url` each time a card is shown, answered
+/// or dismissed.
 pub fn webhook(url: impl Into<String>) -> Builder {
     Builder::new(Target::Webhook { url: url.into() })
 }
 
-/// Send every answer to a table in a Supabase project.
+/// Send a row to a table in a Supabase project each time a card is shown,
+/// answered or dismissed.
 ///
 /// `project_url` is the project's URL (`https://<ref>.supabase.co`) and
 /// `publishable_key` its publishable key. The table has to exist first: run
@@ -237,7 +240,7 @@ impl fmt::Display for StartError {
 
 impl std::error::Error for StartError {}
 
-/// A [`Sink`] that sends every answer and dismissal to an HTTP endpoint.
+/// A [`Sink`] that sends what happens to each card to an HTTP endpoint.
 /// Made by [`webhook`] or [`supabase`]; hand it to
 /// [`PollBear::add_sink`](crate::PollBear::add_sink).
 pub struct HttpSink {

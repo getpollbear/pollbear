@@ -20,10 +20,13 @@ typedef struct PollBearPanel PollBearPanel;
 
 enum {
     POLLBEAR_ANSWERED = 0,  /* index is the option that was picked */
-    POLLBEAR_DISMISSED = 1, /* index is -1 */
+    POLLBEAR_DISMISSED = 1, /* the card was closed unanswered; index is -1 */
+    POLLBEAR_SHOWN = 2,     /* a card went up; index is -1 */
 };
 
-/* Called on the UI thread. survey_id is only valid during the call. */
+/* Called on the UI thread, and never from inside one of your own calls into
+ * PollBear. survey_id is only valid during the call. Ignore event values you
+ * do not know: more may be added. */
 typedef void (*PollBearCallback)(int32_t event,
                                  const char *survey_id,
                                  int32_t index,
@@ -45,8 +48,9 @@ PollBearPanel *pollbear_attach_hwnd(void *hwnd);
  * pollbear_show still works. */
 bool pollbear_set_app(PollBearPanel *panel, const char *app_id, const char *app_version);
 
-/* Call callback whenever someone answers or dismisses a card. Each call adds
- * a listener. context is passed back untouched and must outlive the panel. */
+/* Call callback whenever a card is shown, answered or dismissed. Each call
+ * adds a listener. context is passed back untouched and must outlive the
+ * panel. */
 void pollbear_on_event(PollBearPanel *panel, PollBearCallback callback, void *context);
 
 /* Show a card now, with a row of one-click answers. survey_id is your own
@@ -117,10 +121,11 @@ bool pollbear_is_visible(PollBearPanel *panel);
 
 /* ---- Sending answers somewhere ----------------------------------------- */
 
-/* Send every answer and dismissal to a table in a Supabase project. Create
- * the table first with supabase/setup.sql. Answers are queued on disk and
- * sent in the background, so one given offline goes out later. Call
- * pollbear_set_app first. Returns false if the queue could not be set up. */
+/* Send a row to a table in a Supabase project each time a card is shown,
+ * answered or dismissed. Create the table first with supabase/setup.sql.
+ * Rows are queued on disk and sent in the background, so an answer given
+ * offline goes out later. Call pollbear_set_app first. Returns false if the
+ * queue could not be set up. */
 bool pollbear_send_to_supabase(PollBearPanel *panel,
                                const char *project_url,
                                const char *publishable_key);

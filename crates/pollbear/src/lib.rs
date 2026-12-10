@@ -339,13 +339,13 @@ impl PollBear {
         self.on_ui(|controller| controller.forget());
     }
 
-    /// Call `f` on the UI thread whenever someone answers or dismisses a
-    /// card. It must return quickly.
+    /// Call `f` on the UI thread whenever a card is shown, answered or
+    /// dismissed. It must return quickly.
     pub fn on_event(&self, f: impl FnMut(&Event) + Send + 'static) {
         self.add_sink(Callback(f));
     }
 
-    /// Send every answer and dismissal to `sink` as well.
+    /// Tell `sink` as well whenever a card is shown, answered or dismissed.
     pub fn add_sink(&self, sink: impl Sink) {
         let sink: Box<dyn Sink> = Box::new(sink);
         self.on_ui(move |controller| controller.add_sink(sink));

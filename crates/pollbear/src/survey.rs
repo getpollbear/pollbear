@@ -119,6 +119,33 @@ pub struct Answer {
     pub answered_at: SystemTime,
 }
 
+impl Answer {
+    /// An answer made by hand. PollBear makes the real ones; this is for
+    /// testing a [`Sink`] of your own.
+    ///
+    /// ```
+    /// use pollbear::{Answer, AnswerValue, Event};
+    /// use std::time::SystemTime;
+    ///
+    /// let value = AnswerValue::Choice { index: 2, label: "Good".to_owned() };
+    /// let event = Event::Answered(Answer::new("export-quality", "q1", value, SystemTime::now()));
+    /// assert_eq!(event.survey_id(), "export-quality");
+    /// ```
+    pub fn new(
+        survey_id: impl Into<String>,
+        question_id: impl Into<String>,
+        value: AnswerValue,
+        answered_at: SystemTime,
+    ) -> Self {
+        Self {
+            survey_id: survey_id.into(),
+            question_id: question_id.into(),
+            value,
+            answered_at,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AnswerValue {
@@ -126,10 +153,18 @@ pub enum AnswerValue {
     Choice { index: usize, label: String },
 }
 
-/// What the person did with a card.
+/// What happened to a card.
+///
+/// Every card reports `Shown` once, when it goes up. `Answered` or
+/// `Dismissed` may follow. A card that is shown and then neither answered
+/// nor dismissed was ignored, or taken away by the app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
+    /// The card went up, whether a rule asked for it or the app did.
+    Shown {
+        survey_id: String,
+    },
     Answered(Answer),
     /// They closed the card without answering.
     Dismissed {
@@ -140,6 +175,7 @@ pub enum Event {
 impl Event {
     pub fn survey_id(&self) -> &str {
         match self {
+            Event::Shown { survey_id } => survey_id,
             Event::Answered(answer) => &answer.survey_id,
             Event::Dismissed { survey_id } => survey_id,
         }
@@ -148,9 +184,12 @@ impl Event {
 
 /// Where answers go.
 ///
-/// A sink is called on the UI thread every time someone answers or dismisses
-/// a card, for every survey. It must return quickly: hand slow work such as a
-/// network request to another thread.
+/// A sink is called on the UI thread every time a card is shown, answered or
+/// dismissed, for every survey. It must return quickly: hand slow work such
+/// as a network request to another thread.
+///
+/// It is never called from inside your own call into PollBear: a card you
+/// show is reported on the next turn of the event loop.
 ///
 /// For a plain closure use [`PollBear::on_event`](crate::PollBear::on_event).
 pub trait Sink: Send + 'static {
@@ -198,6 +237,10 @@ mod tests {
             survey_id: "a".to_owned(),
         };
         assert_eq!(dismissed.survey_id(), "a");
+        let shown = Event::Shown {
+            survey_id: "c".to_owned(),
+        };
+        assert_eq!(shown.survey_id(), "c");
         let answered = Event::Answered(Answer {
             survey_id: "b".to_owned(),
             question_id: "q1".to_owned(),

@@ -15,7 +15,7 @@ pub(crate) struct Context {
     pub install_id: String,
 }
 
-/// One answer or dismissal as a flat JSON object, ready to send.
+/// One showing, answer or dismissal as a flat JSON object, ready to send.
 ///
 /// `id` is the row's primary key. It is chosen here, not by the server, so
 /// that sending the same answer twice cannot store it twice.
@@ -31,6 +31,7 @@ pub(crate) fn to_json(event: &Event, context: &Context, id: &str, now: SystemTim
             ),
         },
         Event::Dismissed { .. } => ("dismissed", "", None, None, now),
+        Event::Shown { .. } => ("shown", "", None, None, now),
     };
 
     let mut fields: Vec<(&str, String)> = vec![
@@ -38,7 +39,7 @@ pub(crate) fn to_json(event: &Event, context: &Context, id: &str, now: SystemTim
         ("survey_id", quote(event.survey_id())),
         ("outcome", quote(outcome)),
     ];
-    // A dismissal is about the whole card, not one question.
+    // A showing or a dismissal is about the whole card, not one question.
     fields.push((
         "question_id",
         if question_id.is_empty() {
@@ -164,6 +165,17 @@ mod tests {
                     env!("CARGO_PKG_VERSION")
                 )
         );
+    }
+
+    #[test]
+    fn a_showing_has_no_question_or_choice() {
+        let event = Event::Shown {
+            survey_id: "export-quality".to_owned(),
+        };
+        let json = to_json(&event, &context(), "abc", at(1_796_886_902, 0));
+        assert!(json.contains(r#""survey_id":"export-quality","outcome":"shown""#));
+        assert!(json.contains(r#""question_id":null,"choice_index":null,"choice_label":null"#));
+        assert!(json.contains(r#""occurred_at":"2026-12-10T07:15:02.000Z""#));
     }
 
     #[test]

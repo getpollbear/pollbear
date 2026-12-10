@@ -10,7 +10,7 @@
 //! Environment:
 //! - `POLLBEAR_SELFTEST`       run the script (checked by the host)
 //! - `POLLBEAR_SELFTEST_FULL`  also: show from another thread, a panicking
-//!   sink, full size and minimise, then cards asked for by rules
+//!   sink, cards asked for by rules, then full size and minimise
 //! - `POLLBEAR_SELFTEST_OUT`   also write the report to this file
 //! - `POLLBEAR_SELFTEST_PNG`   path prefix for pictures of the card itself
 
@@ -119,6 +119,15 @@ pub(crate) fn run(controller: Rc<Controller>, handle: PollBear, host: String) {
                 t.check("card belongs to the host window", s.attached, s);
                 t.check("card sits in the bottom-right corner", s.pinned, s);
                 t.check("showing the card did not take focus", !s.panel_has_focus, s);
+                let events = t.events();
+                t.check_with(
+                    "the card going up was reported",
+                    matches!(
+                        events.as_slice(),
+                        [Event::Shown { survey_id }] if survey_id == "selftest"
+                    ),
+                    format!("events={events:?}"),
+                );
             },
         },
         Stage {
@@ -143,7 +152,7 @@ pub(crate) fn run(controller: Rc<Controller>, handle: PollBear, host: String) {
                 let events = t.events();
                 let reached = matches!(
                     events.as_slice(),
-                    [Event::Answered(answer)]
+                    [Event::Shown { .. }, Event::Answered(answer)]
                         if answer.survey_id == "selftest"
                             && answer.value == AnswerValue::Choice { index: 2, label: "Good".to_owned() }
                 );
@@ -212,9 +221,13 @@ pub(crate) fn run(controller: Rc<Controller>, handle: PollBear, host: String) {
                 settle_ms: 700,
                 check: |t, _| {
                     let events = t.events();
+                    let answers = events
+                        .iter()
+                        .filter(|event| matches!(event, Event::Answered(_)))
+                        .count();
                     t.check_with(
                         "an answer still arrives after another sink panics",
-                        events.len() == 2 && !t.panic_on_next_event.load(Ordering::SeqCst),
+                        answers == 2 && !t.panic_on_next_event.load(Ordering::SeqCst),
                         format!("events={events:?}"),
                     );
                 },
@@ -230,73 +243,11 @@ pub(crate) fn run(controller: Rc<Controller>, handle: PollBear, host: String) {
                     );
                 },
             },
-            Stage {
-                act: |t| t.controller.show(survey()),
-                settle_ms: 700,
-                check: |t, s| t.check("card can be shown again", s.panel_visible, s),
-            },
-            // Full size is native fullscreen on macOS and maximised on Windows.
-            Stage {
-                act: |t| t.controller.surface().debug_set_zoomed(true),
-                settle_ms: 2500,
-                check: |t, s| {
-                    t.check(
-                        "card is on screen with the host at full size",
-                        s.panel_visible,
-                        s,
-                    );
-                    t.check("card is pinned with the host at full size", s.pinned, s);
-                },
-            },
-            Stage {
-                act: |t| t.controller.surface().debug_set_zoomed(false),
-                settle_ms: 2500,
-                check: |t, s| {
-                    t.check(
-                        "card is on screen after leaving full size",
-                        s.panel_visible,
-                        s,
-                    );
-                    t.check("card is pinned after leaving full size", s.pinned, s);
-                },
-            },
-            Stage {
-                act: |t| t.controller.surface().debug_set_minimized(true),
-                settle_ms: 1800,
-                check: |t, s| {
-                    t.check(
-                        "card leaves the screen with a minimised host",
-                        !s.panel_visible,
-                        s,
-                    );
-                },
-            },
-            Stage {
-                act: |t| t.controller.surface().debug_set_minimized(false),
-                settle_ms: 1800,
-                check: |t, s| {
-                    t.check(
-                        "card comes back when the host is restored",
-                        s.panel_visible,
-                        s,
-                    );
-                    t.check("card is pinned after the host is restored", s.pinned, s);
-                },
-            },
-            Stage {
-                act: |t| t.handle.hide(),
-                settle_ms: 400,
-                check: |t, s| {
-                    t.check("card goes away when the host hides it", !s.panel_visible, s);
-                    t.check_with(
-                        "the handle reports the card as hidden",
-                        !t.handle.is_visible(),
-                        String::new(),
-                    );
-                },
-            },
-            // From here on the app never calls `show`: it only says what
-            // happened, from another thread, and rules decide.
+            // In the stages down to the gap, the app never calls `show`: it
+            // only says what happened, from another thread, and rules
+            // decide. They come before the window-state stages so that the
+            // host is still in front and the click on the close button can
+            // be real input.
             Stage {
                 act: |t| {
                     t.handle.set_limits(Limits::none());
@@ -329,6 +280,18 @@ pub(crate) fn run(controller: Rc<Controller>, handle: PollBear, host: String) {
                     t.check("a rule's card appears after its delay", s.panel_visible, s);
                     t.check("a rule's card is pinned", s.pinned, s);
                     t.check("a rule's card did not take focus", !s.panel_has_focus, s);
+                    let events = t.events();
+                    let reported = events
+                        .iter()
+                        .filter(|event| {
+                            matches!(event, Event::Shown { survey_id } if survey_id == "selftest-rule")
+                        })
+                        .count();
+                    t.check_with(
+                        "a rule's card going up was reported, once",
+                        reported == 1,
+                        format!("events={events:?}"),
+                    );
                 },
             },
             Stage {
@@ -401,6 +364,72 @@ pub(crate) fn run(controller: Rc<Controller>, handle: PollBear, host: String) {
                 },
                 settle_ms: 700,
                 check: |t, s| t.check("the gap between cards holds", !s.panel_visible, s),
+            },
+            // Back to showing by hand, for the window-state stages.
+            Stage {
+                act: |t| t.controller.show(survey()),
+                settle_ms: 700,
+                check: |t, s| t.check("card can be shown again", s.panel_visible, s),
+            },
+            // Full size is native fullscreen on macOS and maximised on Windows.
+            Stage {
+                act: |t| t.controller.surface().debug_set_zoomed(true),
+                settle_ms: 2500,
+                check: |t, s| {
+                    t.check(
+                        "card is on screen with the host at full size",
+                        s.panel_visible,
+                        s,
+                    );
+                    t.check("card is pinned with the host at full size", s.pinned, s);
+                },
+            },
+            Stage {
+                act: |t| t.controller.surface().debug_set_zoomed(false),
+                settle_ms: 2500,
+                check: |t, s| {
+                    t.check(
+                        "card is on screen after leaving full size",
+                        s.panel_visible,
+                        s,
+                    );
+                    t.check("card is pinned after leaving full size", s.pinned, s);
+                },
+            },
+            Stage {
+                act: |t| t.controller.surface().debug_set_minimized(true),
+                settle_ms: 1800,
+                check: |t, s| {
+                    t.check(
+                        "card leaves the screen with a minimised host",
+                        !s.panel_visible,
+                        s,
+                    );
+                },
+            },
+            Stage {
+                act: |t| t.controller.surface().debug_set_minimized(false),
+                settle_ms: 1800,
+                check: |t, s| {
+                    t.check(
+                        "card comes back when the host is restored",
+                        s.panel_visible,
+                        s,
+                    );
+                    t.check("card is pinned after the host is restored", s.pinned, s);
+                },
+            },
+            Stage {
+                act: |t| t.handle.hide(),
+                settle_ms: 400,
+                check: |t, s| {
+                    t.check("card goes away when the host hides it", !s.panel_visible, s);
+                    t.check_with(
+                        "the handle reports the card as hidden",
+                        !t.handle.is_visible(),
+                        String::new(),
+                    );
+                },
             },
         ]);
     }

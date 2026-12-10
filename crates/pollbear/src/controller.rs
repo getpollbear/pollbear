@@ -6,6 +6,7 @@
 //! here is written twice. Everything in this module runs on the UI thread.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -89,6 +90,11 @@ pub(crate) struct Controller<S: Surface = Panel> {
     notes: RefCell<Rc<RefCell<Notebook>>>,
     /// Numbers each [`Wait`].
     waits: Cell<u64>,
+    /// What has happened to cards and not been told to the sinks yet,
+    /// oldest first.
+    news: RefCell<VecDeque<Event>>,
+    /// The sinks are being told right now.
+    telling: Cell<bool>,
     #[cfg(test)]
     fixed_now: Cell<Option<u64>>,
     #[cfg(test)]
@@ -113,6 +119,8 @@ impl<S: Surface + 'static> Controller<S> {
             flags,
             notes: RefCell::new(Rc::new(RefCell::new(Notebook::unkept(now_ms())))),
             waits: Cell::new(0),
+            news: RefCell::new(VecDeque::new()),
+            telling: Cell::new(false),
             #[cfg(test)]
             fixed_now: Cell::new(None),
             #[cfg(test)]
@@ -126,14 +134,14 @@ impl<S: Surface + 'static> Controller<S> {
 
     /// Show `survey` now, replacing whatever card is up. Rules and limits
     /// are not consulted, but the card is remembered, so they count it.
-    pub(crate) fn show(&self, survey: Survey) {
+    pub(crate) fn show(self: &Rc<Self>, survey: Survey) {
         // Shown because the app said so: it goes up even if it cannot be
         // remembered.
         let _ = self.put_up(survey, false);
     }
 
     /// Show a survey from the catalog. Returns false if the id is unknown.
-    pub(crate) fn show_id(&self, id: &str) -> bool {
+    pub(crate) fn show_id(self: &Rc<Self>, id: &str) -> bool {
         let survey = self
             .state
             .borrow()
@@ -450,12 +458,12 @@ impl<S: Surface + 'static> Controller<S> {
         Ok(())
     }
 
-    /// Remember that `survey` is being shown, then show it.
+    /// Remember that `survey` is being shown, show it, and report that.
     ///
     /// A card that a rule asked for is shown only once that is safely
     /// written down. If it cannot be, the card stays away: asking again on
     /// every run would be worse than not asking.
-    fn put_up(&self, survey: Survey, by_rule: bool) -> Decision {
+    fn put_up(self: &Rc<Self>, survey: Survey, by_rule: bool) -> Decision {
         {
             let notes = self.notes();
             let mut notes = notes.borrow_mut();
@@ -468,6 +476,7 @@ impl<S: Surface + 'static> Controller<S> {
 
         self.generation.set(self.generation.get() + 1);
         let layout = self.measure(&survey, Phase::Question);
+        let survey_id = survey.id.clone();
         {
             let mut state = self.state.borrow_mut();
             state.survey = Some(survey);
@@ -477,6 +486,7 @@ impl<S: Surface + 'static> Controller<S> {
             state.waiting = None;
         }
         self.present();
+        self.emit_later(Event::Shown { survey_id });
         Ok(())
     }
 
@@ -584,18 +594,57 @@ impl<S: Surface + 'static> Controller<S> {
         }
     }
 
-    /// Tell every sink. The sinks are taken out of the shared state first, so
-    /// a sink may add another sink or show a new card without a double
-    /// borrow. A sink is the host's code: if one panics, the others are still
-    /// told and the panic stops here.
+    /// Tell every sink about `event` now, after anything still waiting to be
+    /// told. For what the person did, which arrives from the event loop.
     fn emit(&self, event: Event) {
-        let mut sinks = std::mem::take(&mut self.state.borrow_mut().sinks);
-        for sink in sinks.iter_mut() {
-            guard((), || sink.event(&event));
+        self.news.borrow_mut().push_back(event);
+        self.tell();
+    }
+
+    /// Tell every sink about `event` on the next turn of the event loop.
+    ///
+    /// For what PollBear did because the app asked: a card going up. The
+    /// app may be in the middle of its own call into PollBear, holding a
+    /// lock that its listener also takes, so a listener is never called
+    /// from inside such a call.
+    fn emit_later(self: &Rc<Self>, event: Event) {
+        self.news.borrow_mut().push_back(event);
+        let weak = Rc::downgrade(self);
+        self.surface.after(
+            0,
+            Box::new(move || {
+                if let Some(controller) = weak.upgrade() {
+                    controller.tell();
+                }
+            }),
+        );
+    }
+
+    /// Tell the sinks everything that is waiting, in order.
+    ///
+    /// The sinks are taken out of the shared state while they are told, so
+    /// a sink may add another sink or show a new card without a double
+    /// borrow. What a sink sets off while being told joins the queue and
+    /// is told after the event in hand, to every sink. A sink is the host's
+    /// code: if one panics, the others are still told and the panic stops
+    /// here.
+    fn tell(&self) {
+        if self.telling.replace(true) {
+            return;
         }
-        let mut state = self.state.borrow_mut();
-        let added_meanwhile = std::mem::replace(&mut state.sinks, sinks);
-        state.sinks.extend(added_meanwhile);
+        loop {
+            let Some(event) = self.news.borrow_mut().pop_front() else {
+                break;
+            };
+            let mut sinks = std::mem::take(&mut self.state.borrow_mut().sinks);
+            for sink in sinks.iter_mut() {
+                guard((), || sink.event(&event));
+            }
+            let mut state = self.state.borrow_mut();
+            let added_meanwhile = std::mem::replace(&mut state.sinks, sinks);
+            state.sinks.extend(added_meanwhile);
+        }
+        self.telling.set(false);
     }
 }
 
@@ -657,6 +706,20 @@ mod tests {
             }
         }
 
+        /// Fire the timers due within `ms`, and leave the rest waiting.
+        /// With zero, that is one turn of the event loop.
+        fn fire_up_to(&self, ms: u64) {
+            let (due, later): (Vec<_>, Vec<_>) = self
+                .timers
+                .borrow_mut()
+                .drain(..)
+                .partition(|(delay, _)| *delay <= ms);
+            *self.timers.borrow_mut() = later;
+            for (_, f) in due {
+                f();
+            }
+        }
+
         /// The delays of the timers that have not fired yet.
         fn pending(&self) -> Vec<u64> {
             self.timers.borrow().iter().map(|(ms, _)| *ms).collect()
@@ -682,6 +745,24 @@ mod tests {
                 .as_ref()
                 .filter(|_| self.visible())
                 .map(|survey| survey.id.clone())
+        }
+
+        /// What the sinks have been told people did, showings left out.
+        fn outcomes(&self) -> Vec<Event> {
+            outcomes_of(&self.events)
+        }
+
+        /// The surveys whose cards the sinks were told went up, in order.
+        fn shown(&self) -> Vec<String> {
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Shown { survey_id } => Some(survey_id.clone()),
+                    _ => None,
+                })
+                .collect()
         }
 
         fn set_now(&self, now: u64) {
@@ -746,6 +827,28 @@ mod tests {
         }
     }
 
+    /// The events in `log` that are about what a person did.
+    fn outcomes_of(log: &Arc<Mutex<Vec<Event>>>) -> Vec<Event> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|event| !matches!(event, Event::Shown { .. }))
+            .cloned()
+            .collect()
+    }
+
+    fn shown(survey_id: &str) -> Event {
+        Event::Shown {
+            survey_id: survey_id.to_owned(),
+        }
+    }
+
+    fn dismissed(survey_id: &str) -> Event {
+        Event::Dismissed {
+            survey_id: survey_id.to_owned(),
+        }
+    }
+
     struct Panicker;
     impl Sink for Panicker {
         fn event(&mut self, _event: &Event) {
@@ -788,9 +891,10 @@ mod tests {
     fn answering_reports_once_says_thanks_then_goes_away() {
         let f = fixture();
         f.controller.show(survey());
+        f.controller.surface().fire_up_to(0);
         click(&f.controller, Hit::Option(2));
 
-        let events = f.events.lock().unwrap().clone();
+        let events = f.outcomes();
         assert_eq!(events.len(), 1);
         let Event::Answered(answer) = &events[0] else {
             panic!("expected an answer, got {events:?}");
@@ -824,20 +928,16 @@ mod tests {
         // Click where a button used to be.
         f.controller.pointer_down(150.0, 22.0);
         f.controller.pointer_up(150.0, 22.0);
-        assert_eq!(f.events.lock().unwrap().len(), 1);
+        assert_eq!(f.outcomes().len(), 1);
     }
 
     #[test]
     fn closing_reports_a_dismissal_and_hides_at_once() {
         let f = fixture();
         f.controller.show(survey());
+        f.controller.surface().fire_up_to(0);
         click(&f.controller, Hit::Close);
-        assert_eq!(
-            *f.events.lock().unwrap(),
-            [Event::Dismissed {
-                survey_id: "export-quality".to_owned()
-            }]
-        );
+        assert_eq!(f.outcomes(), [dismissed("export-quality")]);
         assert!(!f.visible());
         assert!(f.controller.surface().timers.borrow().is_empty());
     }
@@ -850,7 +950,7 @@ mod tests {
         let (x2, y2) = f.controller.rect_of(Hit::Option(1)).unwrap().center();
         f.controller.pointer_down(x, y);
         f.controller.pointer_up(x2, y2);
-        assert!(f.events.lock().unwrap().is_empty());
+        assert!(f.outcomes().is_empty());
         assert!(f.visible());
     }
 
@@ -888,11 +988,14 @@ mod tests {
         let late = Arc::new(Mutex::new(Vec::new()));
         f.controller.add_sink(Box::new(Recorder(late.clone())));
 
+        // Both the showing and the answer are told during the click, so the
+        // sink panics twice, and neither time may it cost the others.
         f.controller.show(survey());
         quietly(|| click(&f.controller, Hit::Option(0)));
 
-        assert_eq!(f.events.lock().unwrap().len(), 1);
-        assert_eq!(late.lock().unwrap().len(), 1);
+        assert_eq!(f.events.lock().unwrap().len(), 2);
+        assert_eq!(late.lock().unwrap().len(), 2);
+        assert_eq!(outcomes_of(&late).len(), 1);
         // The card carried on to its thank-you and can still be hidden.
         f.controller.surface().fire_timers();
         assert!(!f.visible());
@@ -905,7 +1008,7 @@ mod tests {
         unsafe impl Send for Chain {}
         impl Sink for Chain {
             fn event(&mut self, event: &Event) {
-                if event.survey_id() == "export-quality"
+                if matches!(event, Event::Answered(answer) if answer.survey_id == "export-quality")
                     && let Some(controller) = self.0.upgrade()
                 {
                     controller.show(Survey::choice("follow-up", "Why?", ["Slow", "Wrong"]));
@@ -923,14 +1026,33 @@ mod tests {
         f.controller.surface().fire_timers();
         assert!(f.visible());
         click(&f.controller, Hit::Option(1));
-        let ids: Vec<String> = f
+
+        // Every sink hears everything, in the order it happened: the
+        // follow-up going up is told after the answer that set it off, not
+        // lost because sinks were busy being told about that answer.
+        let story: Vec<(&str, String)> = f
             .events
             .lock()
             .unwrap()
             .iter()
-            .map(|e| e.survey_id().to_owned())
+            .map(|event| {
+                let what = match event {
+                    Event::Shown { .. } => "shown",
+                    Event::Answered(_) => "answered",
+                    Event::Dismissed { .. } => "dismissed",
+                };
+                (what, event.survey_id().to_owned())
+            })
             .collect();
-        assert_eq!(ids, ["export-quality", "follow-up"]);
+        assert_eq!(
+            story,
+            [
+                ("shown", "export-quality".to_owned()),
+                ("answered", "export-quality".to_owned()),
+                ("shown", "follow-up".to_owned()),
+                ("answered", "follow-up".to_owned()),
+            ]
+        );
     }
 
     #[test]
@@ -967,6 +1089,85 @@ mod tests {
         f.controller.show(survey());
         f.controller.relayout();
         assert_eq!(f.controller.surface().presented.borrow().len(), 2);
+    }
+
+    // --- Saying that a card went up -------------------------------------
+
+    #[test]
+    fn a_card_going_up_is_reported_after_the_call_that_showed_it() {
+        let f = fixture();
+        f.controller.show(survey());
+        // Not from inside `show`: the app may be holding a lock that its
+        // own listener takes.
+        assert!(f.events.lock().unwrap().is_empty());
+        assert_eq!(f.controller.surface().pending(), [0]);
+
+        f.controller.surface().fire_up_to(0);
+        assert_eq!(*f.events.lock().unwrap(), [shown("export-quality")]);
+
+        // Laying the card out again, or saying thanks, is not a new showing.
+        f.controller.relayout();
+        click(&f.controller, Hit::Option(0));
+        f.controller.surface().fire_timers();
+        assert_eq!(f.shown(), ["export-quality"]);
+    }
+
+    #[test]
+    fn a_showing_is_told_before_what_was_done_with_the_card() {
+        let f = fixture();
+        f.controller.show(survey());
+        // The click lands before the loop has come round to the showing.
+        click(&f.controller, Hit::Close);
+        assert_eq!(
+            *f.events.lock().unwrap(),
+            [shown("export-quality"), dismissed("export-quality")]
+        );
+        // The turn of the loop that was arranged finds nothing left to tell.
+        f.controller.surface().fire_timers();
+        assert_eq!(f.events.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_card_that_replaces_another_is_reported_too() {
+        let f = fixture();
+        f.controller.show(survey());
+        f.controller
+            .show(Survey::choice("second", "Another?", ["No", "Yes"]));
+        f.controller.surface().fire_timers();
+        assert_eq!(f.shown(), ["export-quality", "second"]);
+    }
+
+    #[test]
+    fn a_rules_card_is_reported_when_it_goes_up_and_not_before() {
+        let f = fixture();
+        f.controller.add_surveys(vec![asked_by(
+            "by-rule",
+            Rule::on("export-finished").delay(Duration::from_secs(2)),
+        )]);
+        f.track("export-finished", T0);
+        f.controller.surface().fire_up_to(0);
+        assert!(f.shown().is_empty(), "it is still waiting out its delay");
+
+        // The delay ends and the card goes up; one more turn of the loop
+        // reports it.
+        f.controller.surface().fire_timers();
+        assert!(f.visible());
+        f.controller.surface().fire_up_to(0);
+        assert_eq!(f.shown(), ["by-rule"]);
+    }
+
+    #[test]
+    fn a_card_that_was_held_back_is_not_reported() {
+        let f = fixture();
+        f.controller.add_surveys(vec![asked_by(
+            "by-rule",
+            Rule::on("export-finished").from_nth(2),
+        )]);
+        f.track("export-finished", T0);
+        f.set_quiet(true);
+        f.track("export-finished", T0);
+        f.controller.surface().fire_timers();
+        assert!(f.events.lock().unwrap().is_empty());
     }
 
     // --- When to ask ----------------------------------------------------
@@ -1155,7 +1356,7 @@ mod tests {
         );
         assert!(!f.visible());
         // Nobody closed the card, so nobody is told it was dismissed.
-        assert!(f.events.lock().unwrap().is_empty());
+        assert!(f.outcomes().is_empty());
 
         // What happened during the quiet still counts afterwards.
         f.set_quiet(false);
@@ -1328,6 +1529,9 @@ mod tests {
             Some(Skip::MemoryFailed)
         );
         assert!(!f.visible());
+        // A card that never went up is not reported as shown.
+        f.controller.surface().fire_timers();
+        assert!(f.shown().is_empty());
     }
 
     #[test]

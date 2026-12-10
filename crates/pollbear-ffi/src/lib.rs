@@ -25,10 +25,12 @@ pub struct PollBearPanel {
 
 pub const POLLBEAR_ANSWERED: i32 = 0;
 pub const POLLBEAR_DISMISSED: i32 = 1;
+pub const POLLBEAR_SHOWN: i32 = 2;
 
-/// Called on the UI thread. `event` is `POLLBEAR_ANSWERED` (with the option's
-/// index) or `POLLBEAR_DISMISSED` (with index -1). `survey_id` is only valid
-/// for the duration of the call.
+/// Called on the UI thread. `event` is `POLLBEAR_SHOWN` or
+/// `POLLBEAR_DISMISSED` (both with index -1), or `POLLBEAR_ANSWERED` (with
+/// the option's index). `survey_id` is only valid for the duration of the
+/// call.
 pub type PollBearCallback = Option<
     unsafe extern "C" fn(event: i32, survey_id: *const c_char, index: i32, context: *mut c_void),
 >;
@@ -168,6 +170,20 @@ fn rule_from(event: String, options: Option<&PollBearRule>) -> Rule {
     rule
 }
 
+/// The event code and option index the C callback gets for `event`, or
+/// `None` for an event this interface has no code for yet.
+fn code_for(event: &Event) -> Option<(i32, i32)> {
+    match event {
+        Event::Shown { .. } => Some((POLLBEAR_SHOWN, -1)),
+        Event::Answered(answer) => match &answer.value {
+            AnswerValue::Choice { index, .. } => Some((POLLBEAR_ANSWERED, *index as i32)),
+            _ => None,
+        },
+        Event::Dismissed { .. } => Some((POLLBEAR_DISMISSED, -1)),
+        _ => None,
+    }
+}
+
 /// Attach to the window that contains `ns_view` (an `NSView *`). Call on the
 /// main thread. Returns null on failure.
 ///
@@ -241,8 +257,9 @@ pub unsafe extern "C" fn pollbear_set_app(
     })
 }
 
-/// Call `callback` on the UI thread whenever someone answers or dismisses a
-/// card. Each call adds a listener; none are replaced.
+/// Call `callback` on the UI thread whenever a card is shown, answered or
+/// dismissed. Each call adds a listener; none are replaced. It is never
+/// called from inside one of your own calls into PollBear.
 ///
 /// # Safety
 /// `panel` must be null or come from an attach function and not be freed.
@@ -264,13 +281,8 @@ pub unsafe extern "C" fn pollbear_on_event(
         };
         let context = Context(context);
         panel.bear.on_event(move |event| {
-            let (kind, index) = match event {
-                Event::Answered(answer) => match &answer.value {
-                    AnswerValue::Choice { index, .. } => (POLLBEAR_ANSWERED, *index as i32),
-                    _ => return,
-                },
-                Event::Dismissed { .. } => (POLLBEAR_DISMISSED, -1),
-                _ => return,
+            let Some((kind, index)) = code_for(event) else {
+                return;
             };
             let Ok(survey_id) = CString::new(event.survey_id()) else {
                 return;
@@ -449,9 +461,10 @@ fn send_with(panel: &PollBearPanel, builder: pollbear::http::Builder) -> bool {
     }
 }
 
-/// Send every answer and dismissal to a table in a Supabase project. The
-/// table must exist first: see `supabase/setup.sql`. Answers are queued on
-/// disk and sent in the background, so one given offline goes out later.
+/// Send a row to a table in a Supabase project each time a card is shown,
+/// answered or dismissed. The table must exist first: see
+/// `supabase/setup.sql`. Rows are queued on disk and sent in the
+/// background, so an answer given offline goes out later.
 /// Call `pollbear_set_app` first. Returns false if the queue could not be
 /// set up.
 ///
@@ -480,8 +493,8 @@ pub unsafe extern "C" fn pollbear_send_to_supabase(
     })
 }
 
-/// Send every answer and dismissal as a JSON `POST` to `url`. Queued and
-/// retried like `pollbear_send_to_supabase`. Call `pollbear_set_app` first.
+/// Send the same rows as a JSON `POST` to `url`. Queued and retried like
+/// `pollbear_send_to_supabase`. Call `pollbear_set_app` first.
 /// Returns false if the queue could not be set up.
 ///
 /// # Safety
@@ -637,6 +650,28 @@ mod tests {
             rule_from("export".to_owned(), Some(&options)),
             Rule::on("export")
         );
+    }
+
+    #[test]
+    fn each_event_has_a_code_for_the_callback() {
+        use pollbear::Answer;
+        use std::time::SystemTime;
+
+        let shown = Event::Shown {
+            survey_id: "s".to_owned(),
+        };
+        assert_eq!(code_for(&shown), Some((POLLBEAR_SHOWN, -1)));
+        let dismissed = Event::Dismissed {
+            survey_id: "s".to_owned(),
+        };
+        assert_eq!(code_for(&dismissed), Some((POLLBEAR_DISMISSED, -1)));
+
+        let second_option = AnswerValue::Choice {
+            index: 1,
+            label: "Good".to_owned(),
+        };
+        let answered = Event::Answered(Answer::new("s", "q1", second_option, SystemTime::now()));
+        assert_eq!(code_for(&answered), Some((POLLBEAR_ANSWERED, 1)));
     }
 
     #[test]
