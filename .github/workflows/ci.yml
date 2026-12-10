@@ -131,3 +131,13 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         timeout-minutes: 5
         run: hosts/swift/build.sh rules
+
+      # The library for both kinds of Mac, then the Swift wrapper's own
+      # tests against it and a real window.
+      - name: Swift package
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        timeout-minutes: 15
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          swift/build-xcframework.sh
+          swift test --package-path swift/PollBearKit

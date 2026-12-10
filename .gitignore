@@ -1,4 +1,8 @@
 /target
 /hosts/swift/build
 /hosts/tauri/gen
+# Built by swift/build-xcframework.sh.
+/swift/PollBearKit/PollBearFFI.xcframework
+/swift/PollBearKit/.build
+/swift/PollBearKit/.swiftpm
 .DS_Store

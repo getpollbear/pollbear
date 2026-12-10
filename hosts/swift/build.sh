@@ -27,12 +27,12 @@ case "${1:-run}" in
     selftest) POLLBEAR_SELFTEST=1 exec "$here/build/host-swift" ;;
     rules)
         # The second run checks what the first one left on disk. Both keep
-        # their notes in a folder of their own, which is removed afterwards.
-        notes="$HOME/Library/Application Support/io.pollbear.host.swift.rules"
+        # their notes in a temporary folder, which is removed afterwards.
+        notes=$(mktemp -d)
         status=0
-        POLLBEAR_RULES_CHECK=1 "$here/build/host-swift" || status=$?
+        POLLBEAR_RULES_CHECK=1 POLLBEAR_RULES_DIR="$notes" "$here/build/host-swift" || status=$?
         if [ "$status" -eq 0 ]; then
-            POLLBEAR_RULES_CHECK=2 "$here/build/host-swift" || status=$?
+            POLLBEAR_RULES_CHECK=2 POLLBEAR_RULES_DIR="$notes" "$here/build/host-swift" || status=$?
         fi
         rm -rf "$notes"
         exit "$status"

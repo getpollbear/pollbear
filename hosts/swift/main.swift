@@ -31,12 +31,12 @@ final class Bear {
         // would always say which app it is, and pass its own project URL
         // and key.
         if let url = environment["POLLBEAR_WEBHOOK"] {
-            _ = pollbear_set_app(panel, "io.pollbear.host.swift", "0.0.0")
+            _ = pollbear_set_app(panel, "io.pollbear.host.swift", "0.0.0", nil)
             _ = pollbear_send_to_webhook(panel, url)
         } else if let url = environment["POLLBEAR_SUPABASE_URL"],
             let key = environment["POLLBEAR_SUPABASE_KEY"]
         {
-            _ = pollbear_set_app(panel, "io.pollbear.host.swift", "0.0.0")
+            _ = pollbear_set_app(panel, "io.pollbear.host.swift", "0.0.0", nil)
             _ = pollbear_send_to_supabase(panel, url, key)
         }
 
@@ -119,10 +119,11 @@ final class RulesCheck {
     }
 
     func start() {
-        // Its own folder, so it never meets what other runs of this host
-        // remember.
-        if !pollbear_set_app(panel, "io.pollbear.host.swift.rules", "0.0.0") {
-            failed.append("pollbear_set_app could not use the app's folder")
+        // A folder of its own, named by whoever runs the check, so it
+        // never meets what other runs of this host remember.
+        let notes = ProcessInfo.processInfo.environment["POLLBEAR_RULES_DIR"]
+        if !pollbear_set_app(panel, "io.pollbear.host.swift.rules", "0.0.0", notes) {
+            failed.append("pollbear_set_app could not use the folder")
         }
         pollbear_set_gap(panel, 0)
         steps = secondRun ? secondRunSteps() : firstRunSteps()

@@ -39,14 +39,20 @@ PollBearPanel *pollbear_attach_ns_view(void *ns_view);
 PollBearPanel *pollbear_attach_hwnd(void *hwnd);
 
 /* Say which app this is. app_id names it (a reverse-DNS id works well) and
- * decides where PollBear keeps its files; app_version is stored with every
- * answer. From here on PollBear remembers across runs what has happened and
- * what it has asked. Call it once, right after attaching.
+ * app_version is stored with every answer. From here on PollBear remembers
+ * across runs what has happened and what it has asked. Call it once, right
+ * after attaching.
  *
- * Returns false if the app's folder cannot be used. Then no rule asks
- * anything (asking again on every run would be worse than not asking);
- * pollbear_show still works. */
-bool pollbear_set_app(PollBearPanel *panel, const char *app_id, const char *app_version);
+ * storage_dir is the folder PollBear keeps its files in. Pass NULL for
+ * <the user's app data folder>/<app_id>/pollbear.
+ *
+ * Returns false if the folder cannot be used. Then no rule asks anything
+ * (asking again on every run would be worse than not asking); pollbear_show
+ * still works. */
+bool pollbear_set_app(PollBearPanel *panel,
+                      const char *app_id,
+                      const char *app_version,
+                      const char *storage_dir);
 
 /* Call callback whenever a card is shown, answered or dismissed. Each call
  * adds a listener. context is passed back untouched and must outlive the

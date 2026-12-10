@@ -160,8 +160,32 @@ What it remembers is one small text file, `history.txt`, in the app's data
 folder: how often each event has happened and which surveys were shown. It
 never leaves the machine.
 
-From C or Swift the same things are `pollbear_set_app`, `pollbear_add_survey`,
+From C the same things are `pollbear_set_app`, `pollbear_add_survey`,
 `pollbear_track` and `pollbear_set_quiet`.
+
+## From Swift
+
+`swift/PollBearKit` is a Swift package around the C interface.
+
+```swift
+import PollBearKit
+
+let bear = PollBear(window: window) // on the main thread
+bear?.setApp(id: "com.example.editor", version: "1.2.0")
+bear?.add(
+    .init(id: "export-quality", question: "How was that export?", options: ["Bad", "Fine", "Good"]),
+    when: .on("export-finished", fromNth: 3)
+)
+
+bear?.track("export-finished") // wherever it happens, from any thread
+bear?.setQuiet(true)           // while a card would be in the way
+bear?.onEvent { event in print(event) }
+```
+
+The package links a prebuilt library that is not in the repository. Build it
+once with `swift/build-xcframework.sh`: one file for Apple Silicon and Intel
+Macs, about 2.4 MB. `swift/vendor.sh <folder>` builds it and copies the whole
+package into another project.
 
 ## Sending answers somewhere
 
@@ -235,5 +259,6 @@ pointer.
 |---|---|
 | `crates/pollbear` | The library: the card's behaviour and look (shared), the two native panels, when to ask (rules and what is remembered), sending answers (`http` feature), the self-test |
 | `crates/pollbear-ffi` | C interface (`include/pollbear.h`) for Swift, C++ and others |
+| `swift/` | The Swift package (`PollBearKit`) and the scripts that build its library |
 | `hosts/` | One small app per toolkit, each showing the same card |
 | `supabase/setup.sql` | The table the rows go to, for your own Supabase project |

@@ -170,6 +170,15 @@ fn rule_from(event: String, options: Option<&PollBearRule>) -> Rule {
     rule
 }
 
+/// The app named `id`, keeping its files in `storage_dir` if one is given.
+fn app_from(id: String, version: String, storage_dir: Option<String>) -> App {
+    let app = App::new(id, version);
+    match storage_dir.filter(|dir| !dir.is_empty()) {
+        Some(dir) => app.storage_dir(dir),
+        None => app,
+    }
+}
+
 /// The event code and option index the C callback gets for `event`, or
 /// `None` for an event this interface has no code for yet.
 fn code_for(event: &Event) -> Option<(i32, i32)> {
@@ -212,13 +221,15 @@ pub unsafe extern "C" fn pollbear_attach_hwnd(hwnd: *mut c_void) -> *mut PollBea
     })
 }
 
-/// Say which app this is. `app_id` names it and decides where PollBear keeps
-/// its files; `app_version` is stored with every answer. From here on
-/// PollBear remembers across runs what has happened and what it has asked.
-/// Call it once, right after attaching.
+/// Say which app this is. `app_id` names it and `app_version` is stored with
+/// every answer. From here on PollBear remembers across runs what has
+/// happened and what it has asked. Call it once, right after attaching.
 ///
-/// Returns false if the app's folder cannot be used. Then no rule asks
-/// anything (asking again on every run would be worse than not asking);
+/// `storage_dir` is the folder PollBear keeps its files in. Pass null for
+/// `<the user's app data folder>/<app_id>/pollbear`.
+///
+/// Returns false if the folder cannot be used. Then no rule asks anything
+/// (asking again on every run would be worse than not asking);
 /// `pollbear_show` still works.
 ///
 /// # Safety
@@ -229,6 +240,7 @@ pub unsafe extern "C" fn pollbear_set_app(
     panel: *mut PollBearPanel,
     app_id: *const c_char,
     app_version: *const c_char,
+    storage_dir: *const c_char,
 ) -> bool {
     guard(false, || {
         // SAFETY: per this function's contract.
@@ -241,7 +253,12 @@ pub unsafe extern "C" fn pollbear_set_app(
         }) else {
             return false;
         };
-        let app = App::new(id, version);
+        let app = app_from(
+            id,
+            version,
+            // SAFETY: per this function's contract.
+            unsafe { string_from(storage_dir) },
+        );
         let remembered = match panel.bear.remember(&app) {
             Ok(()) => true,
             Err(e) => {
@@ -653,6 +670,21 @@ mod tests {
     }
 
     #[test]
+    fn an_app_keeps_its_files_where_it_is_told_to() {
+        // `App` does not show its folder, but its debug form does.
+        let given = app_from(
+            "a".to_owned(),
+            "1".to_owned(),
+            Some("/tmp/notes".to_owned()),
+        );
+        assert!(format!("{given:?}").contains("/tmp/notes"));
+        for unset in [None, Some(String::new())] {
+            let default = app_from("a".to_owned(), "1".to_owned(), unset);
+            assert!(format!("{default:?}").contains("storage_dir: None"));
+        }
+    }
+
+    #[test]
     fn each_event_has_a_code_for_the_callback() {
         use pollbear::Answer;
         use std::time::SystemTime;
@@ -729,7 +761,12 @@ mod tests {
         let null = std::ptr::null_mut();
         // SAFETY: a null panel is allowed by every function's contract.
         unsafe {
-            assert!(!pollbear_set_app(null, text.as_ptr(), text.as_ptr()));
+            assert!(!pollbear_set_app(
+                null,
+                text.as_ptr(),
+                text.as_ptr(),
+                std::ptr::null()
+            ));
             pollbear_on_event(null, None, std::ptr::null_mut());
             pollbear_show(null, text.as_ptr(), text.as_ptr(), std::ptr::null(), 0);
             pollbear_add_survey(
