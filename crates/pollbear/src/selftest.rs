@@ -10,7 +10,7 @@
 //! Environment:
 //! - `POLLBEAR_SELFTEST`       run the script (checked by the host)
 //! - `POLLBEAR_SELFTEST_FULL`  also: show from another thread, a panicking
-//!   sink, full size and minimise
+//!   sink, full size and minimise, then cards asked for by rules
 //! - `POLLBEAR_SELFTEST_OUT`   also write the report to this file
 //! - `POLLBEAR_SELFTEST_PNG`   path prefix for pictures of the card itself
 
@@ -20,10 +20,12 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::controller::Controller;
 use crate::json::quote;
 use crate::layout::Hit;
+use crate::rules::{Limits, Rule};
 use crate::survey::{AnswerValue, Event, Sink, Survey};
 use crate::{PollBear, Snapshot};
 
@@ -76,6 +78,10 @@ impl Sink for Recorder {
 }
 
 pub(crate) fn run(controller: Rc<Controller>, handle: PollBear, host: String) {
+    // Whatever the host set up, the script remembers for this run only and
+    // writes nothing to disk.
+    controller.detach_memory();
+
     let events = Arc::new(Mutex::new(Vec::new()));
     let panic_on_next_event = Arc::new(AtomicBool::new(false));
     controller.add_sink(Box::new(PanicWhenArmed(panic_on_next_event.clone())));
@@ -289,6 +295,113 @@ pub(crate) fn run(controller: Rc<Controller>, handle: PollBear, host: String) {
                     );
                 },
             },
+            // From here on the app never calls `show`: it only says what
+            // happened, from another thread, and rules decide.
+            Stage {
+                act: |t| {
+                    t.handle.set_limits(Limits::none());
+                    t.handle.add_survey(asked_by(
+                        "selftest-rule",
+                        Rule::on("selftest-export")
+                            .from_nth(2)
+                            .delay(Duration::from_millis(RULE_DELAY_MS)),
+                    ));
+                    t.track_elsewhere("selftest-export");
+                },
+                settle_ms: 700,
+                check: |t, s| {
+                    t.check(
+                        "a rule waits until its event has happened often enough",
+                        !s.panel_visible,
+                        s,
+                    );
+                },
+            },
+            Stage {
+                act: |t| t.track_elsewhere("selftest-export"),
+                settle_ms: 600,
+                check: |t, s| t.check("a rule's card waits out its delay", !s.panel_visible, s),
+            },
+            Stage {
+                act: |_| {},
+                settle_ms: RULE_DELAY_MS + 300,
+                check: |t, s| {
+                    t.check("a rule's card appears after its delay", s.panel_visible, s);
+                    t.check("a rule's card is pinned", s.pinned, s);
+                    t.check("a rule's card did not take focus", !s.panel_has_focus, s);
+                },
+            },
+            Stage {
+                act: |t| t.handle.set_quiet(true),
+                settle_ms: 500,
+                check: |t, s| {
+                    t.check("going quiet takes the card down", !s.panel_visible, s);
+                    t.check_with(
+                        "the handle reports quiet",
+                        t.handle.is_quiet(),
+                        String::new(),
+                    );
+                },
+            },
+            Stage {
+                act: |t| {
+                    t.handle
+                        .add_survey(asked_by("selftest-second", Rule::on("selftest-import")));
+                    t.track_elsewhere("selftest-import");
+                },
+                settle_ms: 700,
+                check: |t, s| t.check("nothing is asked while quiet", !s.panel_visible, s),
+            },
+            Stage {
+                act: |t| {
+                    t.handle.set_quiet(false);
+                    t.track_elsewhere("selftest-import");
+                },
+                settle_ms: 700,
+                check: |t, s| t.check("asking resumes after the quiet", s.panel_visible, s),
+            },
+            Stage {
+                act: |t| t.click(Hit::Close),
+                settle_ms: 600,
+                check: |t, s| {
+                    let events = t.events();
+                    t.check_with(
+                        "closing a rule's card reports a dismissal",
+                        matches!(
+                            events.last(),
+                            Some(Event::Dismissed { survey_id }) if survey_id == "selftest-second"
+                        ),
+                        format!("events={events:?}"),
+                    );
+                    t.check("the closed card is gone", !s.panel_visible, s);
+                },
+            },
+            // Both surveys have now been shown, and their rules ask once.
+            Stage {
+                act: |t| {
+                    t.track_elsewhere("selftest-export");
+                    t.track_elsewhere("selftest-import");
+                },
+                settle_ms: RULE_DELAY_MS + 700,
+                check: |t, s| {
+                    t.check(
+                        "a survey asked once is not asked again",
+                        !s.panel_visible,
+                        s,
+                    );
+                },
+            },
+            // A card was up seconds ago, and the usual gap is a week.
+            Stage {
+                act: |t| {
+                    t.handle.set_limits(Limits::default());
+                    t.handle
+                        .add_survey(asked_by("selftest-third", Rule::on("selftest-open")));
+                    t.track_elsewhere("selftest-open");
+                },
+                settle_ms: 700,
+                check: |t, s| t.check("the gap between cards holds", !s.panel_visible, s),
+            },
         ]);
     }
 
@@ -302,8 +415,17 @@ pub(crate) fn run(controller: Rc<Controller>, handle: PollBear, host: String) {
     );
 }
 
+/// How long the first rule's card waits. Long next to the settle times
+/// around it, so a slow machine cannot blur "not yet" into "now".
+const RULE_DELAY_MS: u64 = 1500;
+
 fn survey() -> Survey {
     Survey::choice("selftest", "How was that export?", ["Bad", "Fine", "Good"])
+}
+
+/// A survey that is asked by `rule`.
+fn asked_by(id: &str, rule: Rule) -> Survey {
+    Survey::choice(id, "Asked by a rule. Was that right?", ["No", "Yes"]).when(rule)
 }
 
 fn run_stage(test: Rc<Test>, stages: Rc<Vec<Stage>>, index: usize) {
@@ -327,6 +449,12 @@ fn run_stage(test: Rc<Test>, stages: Rc<Vec<Stage>>, index: usize) {
 impl Test {
     fn events(&self) -> Vec<Event> {
         self.events.lock().map(|e| e.clone()).unwrap_or_default()
+    }
+
+    /// Say that `event` happened, the way an app's worker thread would.
+    fn track_elsewhere(&self, event: &'static str) {
+        let handle = self.handle.clone();
+        std::thread::spawn(move || handle.track(event));
     }
 
     /// Click the middle of a control on the card.

@@ -221,10 +221,9 @@ pub(crate) fn backoff(base: Duration, cap: Duration, failures: u32) -> Duration 
 
 #[cfg(test)]
 pub(crate) mod testing {
-    //! A stand-in server and a scratch directory, for tests.
+    //! A stand-in server, for tests.
 
     use std::collections::VecDeque;
-    use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
     use super::super::transport::{Request, Transport};
@@ -267,32 +266,13 @@ pub(crate) mod testing {
             result
         }
     }
-
-    /// A fresh directory under the system temp dir, removed when dropped.
-    pub(crate) struct Scratch(pub PathBuf);
-
-    impl Scratch {
-        pub(crate) fn new(label: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "pollbear-test-{label}-{}",
-                super::super::record::uuid_v4()
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{FakeTransport, Scratch};
+    use super::testing::FakeTransport;
     use super::*;
+    use crate::testing::Scratch;
     use std::sync::{Arc, Mutex};
     use std::time::UNIX_EPOCH;
 

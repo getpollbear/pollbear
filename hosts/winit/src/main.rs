@@ -2,11 +2,14 @@
 //!
 //! Run it normally to see and click the card, or with `POLLBEAR_SELFTEST=1`
 //! to run the scripted checks and exit.
+//!
+//! It also shows a rule at work: close the first card, then click the
+//! window. The third click asks a second question.
 
-use pollbear::{PollBear, Survey, http};
+use pollbear::{App as BearApp, Limits, PollBear, Rule, Survey, http};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowId};
 
@@ -40,6 +43,19 @@ impl ApplicationHandler for App {
                 "How was that export?",
                 ["Bad", "Fine", "Good"],
             ));
+
+            // A second survey, asked by a rule. A real app would keep the
+            // default limits and call `remember`, so that this is asked once
+            // per install and not once per run.
+            bear.set_limits(Limits::none());
+            bear.add_survey(
+                Survey::choice(
+                    "third-click",
+                    "Three clicks. Looking for something?",
+                    ["No", "Yes"],
+                )
+                .when(Rule::on("window-clicked").from_nth(3)),
+            );
         }
 
         self.bear = Some(bear);
@@ -47,9 +63,20 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        if let WindowEvent::CloseRequested = event {
-            self.bear = None;
-            event_loop.exit();
+        match event {
+            WindowEvent::CloseRequested => {
+                self.bear = None;
+                event_loop.exit();
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } => {
+                if let Some(bear) = &self.bear {
+                    bear.track("window-clicked");
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -68,10 +95,10 @@ fn send_answers(bear: &PollBear) {
     } else {
         return;
     };
-    let app = http::App::new("io.pollbear.host.winit", env!("CARGO_PKG_VERSION"));
+    let app = BearApp::new("io.pollbear.host.winit", env!("CARGO_PKG_VERSION"));
     match builder
         .on_error(|error| eprintln!("pollbear: {error}"))
-        .start(app)
+        .start(&app)
     {
         Ok(sink) => bear.add_sink(sink),
         Err(e) => eprintln!("pollbear: {e}"),

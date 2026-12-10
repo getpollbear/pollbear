@@ -20,11 +20,13 @@
 | Tauri | passes | passes |
 | SwiftUI, through the C interface | passes | not applicable |
 
-"Passes" means the scripted checks (see below), 26 of them. They show a card,
+"Passes" means the scripted checks (see below), 39 of them. They show a card,
 resize and move the host, click an answer, show a card from another thread,
 make one listener panic on purpose, then take the host through full size and
 minimise. After each step they confirm that the card is still pinned to the
-bottom-right corner and that keyboard focus never left the host.
+bottom-right corner and that keyboard focus never left the host. The last 13
+leave the asking to rules: a card that waits for its event and its delay,
+quiet, asking once, and the gap between cards.
 
 The macOS results are from a developer machine. The Windows results are from
 a hosted CI runner (one small screen at 100% scale), where the script clicks
@@ -45,6 +47,9 @@ hosts/swift/build.sh       # SwiftUI, linked against the C interface
 
 Each host shows the card. Type in the host's text field, click an answer, and
 keep typing: the text should carry on in the field.
+
+The winit host also has a rule in it: close the first card, then click the
+window. The third click asks a second question.
 
 To run the scripted checks instead, set `POLLBEAR_SELFTEST=1`. The host prints
 one line of JSON and exits with 0 on a full pass.
@@ -76,19 +81,97 @@ bear.show(Survey::choice(
 handle is valid. The handle it returns can be cloned, stored anywhere and
 used from any thread.
 
+## Letting it pick the moment
+
+`show` asks right now. Usually it is better to say what happens in your app
+and let PollBear decide. Give each survey a rule, then report events.
+
+```rust
+use pollbear::{App, Rule, Survey};
+
+// Once, at startup.
+let app = App::new("com.example.editor", env!("CARGO_PKG_VERSION"));
+bear.remember(&app)?; // know on the next run what was asked on this one
+
+bear.add_survey(
+    Survey::choice("export-quality", "How was that export?", ["Bad", "Fine", "Good"])
+        .when(Rule::on("export-finished").from_nth(3)),
+);
+
+// Wherever it happens, from any thread.
+bear.track("export-finished");
+
+// While a card would be in the way: recording, presenting, mid-export.
+bear.set_quiet(true);
+```
+
+A rule starts from an event and narrows it down.
+
+| Add to the rule | To |
+|---|---|
+| `.from_nth(3)` | wait for the third time the event happens, counted across runs |
+| `.delay(Duration::from_secs(2))` | let a moment pass after the event |
+| `.chance(0.2)` | ask only one time in five |
+| `.installed_for(days(14))` | leave a new install alone for two weeks |
+| `.repeat_every(days(90))` | ask again every three months |
+| `.until_answered(days(7))` | try again a week after a card was closed, until it is answered |
+
+`days` is `pollbear::days`; the delay is a `std::time::Duration`.
+
+What PollBear will not do:
+
+- **Ask twice.** A survey is asked once per install unless its rule lets it
+  come back.
+- **Crowd.** At most one card a week across all surveys. One event asks at
+  most one survey, and none while a card is up.
+- **Interrupt.** `set_quiet(true)` takes down the card that is up and holds
+  every rule back until `set_quiet(false)`.
+- **Nag when it cannot remember.** If its history cannot be saved, rules stop
+  asking. Asking again on every run would be worse.
+
+`show` skips rules, limits and quiet: it is for a card the person asked for,
+such as a feedback button.
+
+Three things that catch people out:
+
+- **Without `remember`, "once" means once per run.** PollBear then forgets
+  when the app quits.
+- **The week between cards applies while you are developing too.** Your
+  second survey will not appear minutes after your first. Use
+  `bear.set_limits(Limits::none())` while trying things out, and
+  `bear.forget()` to start over.
+- **A misspelt event is silent.** Nothing is waiting for it, so nothing
+  happens.
+
+To see why a card did or did not appear, run a debug build or set
+`POLLBEAR_DEBUG=1`:
+
+```text
+pollbear: not asking "export-quality": its event has happened 1 of 3 times
+pollbear: asking "export-quality"
+pollbear: not asking "nps": another card was shown recently; the gap between cards ends in 6 days
+```
+
+What it remembers is one small text file, `history.txt`, in the app's data
+folder: how often each event has happened and which surveys were shown. It
+never leaves the machine.
+
+From C or Swift the same things are `pollbear_set_app`, `pollbear_add_survey`,
+`pollbear_track` and `pollbear_set_quiet`.
+
 ## Sending answers somewhere
 
 Turn on the `http` feature and add a sink. It can be a table in your own
 Supabase project, or any URL that accepts a JSON `POST`.
 
 ```rust
-use pollbear::http::{self, App};
+use pollbear::{App, http};
 
 let app = App::new("com.example.editor", env!("CARGO_PKG_VERSION"));
 bear.add_sink(
-    http::supabase("https://abcdefgh.supabase.co", "sb_publishable_...").start(app)?,
+    http::supabase("https://abcdefgh.supabase.co", "sb_publishable_...").start(&app)?,
 );
-// or: http::webhook("https://example.com/hooks/pollbear").start(app)?
+// or: http::webhook("https://example.com/hooks/pollbear").start(&app)?
 ```
 
 For Supabase, run [`supabase/setup.sql`](supabase/setup.sql) in the project's
@@ -130,7 +213,7 @@ pointer.
 
 | Path | What |
 |---|---|
-| `crates/pollbear` | The library: the card's behaviour and look (shared), the two native panels, sending answers (`http` feature), the self-test |
+| `crates/pollbear` | The library: the card's behaviour and look (shared), the two native panels, when to ask (rules and what is remembered), sending answers (`http` feature), the self-test |
 | `crates/pollbear-ffi` | C interface (`include/pollbear.h`) for Swift, C++ and others |
 | `hosts/` | One small app per toolkit, each showing the same card |
 | `supabase/setup.sql` | The table answers go to, for your own Supabase project |

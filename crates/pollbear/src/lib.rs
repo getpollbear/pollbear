@@ -25,7 +25,35 @@
 //! [`PollBear::attach`] must be called on the UI thread (the main thread on
 //! macOS), because that is the only place a window handle is valid. The
 //! handle it returns can be cloned and used from any thread.
+//!
+//! # Letting PollBear pick the moment
+//!
+//! Give a survey a [`Rule`] and tell PollBear what happens in the app. It
+//! asks when the rule allows, never more often than its [`Limits`] permit,
+//! and never while the app has asked for quiet.
+//!
+//! ```no_run
+//! # fn demo(bear: &pollbear::PollBear) -> std::io::Result<()> {
+//! use pollbear::{App, Rule, Survey};
+//!
+//! // Once, at startup: remember across runs what has been asked.
+//! bear.remember(&App::new("com.example.editor", env!("CARGO_PKG_VERSION")))?;
+//! bear.add_survey(
+//!     Survey::choice("export-quality", "How was that export?", ["Bad", "Fine", "Good"])
+//!         .when(Rule::on("export-finished").from_nth(3)),
+//! );
+//!
+//! // Wherever it happens, from any thread.
+//! bear.track("export-finished");
+//!
+//! // While a card would be in the way.
+//! bear.set_quiet(true);
+//! # Ok(())
+//! # }
+//! ```
 
+mod app;
+mod clock;
 mod controller;
 mod guard;
 #[cfg(feature = "http")]
@@ -33,10 +61,15 @@ pub mod http;
 #[cfg(any(feature = "http", feature = "selftest"))]
 mod json;
 mod layout;
+mod memory;
 mod paint;
+mod random;
+mod rules;
 #[cfg(feature = "selftest")]
 mod selftest;
 mod survey;
+#[cfg(test)]
+mod testing;
 mod theme;
 
 #[cfg(target_os = "macos")]
@@ -53,14 +86,16 @@ mod platform;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fmt;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::{fmt, io};
 
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle};
 
-use controller::Controller;
+pub use app::App;
+use controller::{Controller, Flags};
+pub use rules::{Limits, Rule, days};
 pub use survey::{Answer, AnswerValue, Event, Question, QuestionKind, Sink, Source, Survey};
 
 #[derive(Debug)]
@@ -121,7 +156,7 @@ pub struct PollBear {
 struct Handle {
     id: u64,
     ui: platform::UiThread,
-    visible: Arc<AtomicBool>,
+    flags: Arc<Flags>,
 }
 
 impl Drop for Handle {
@@ -144,6 +179,7 @@ impl fmt::Debug for PollBear {
         f.debug_struct("PollBear")
             .field("id", &self.inner.id)
             .field("visible", &self.is_visible())
+            .field("quiet", &self.is_quiet())
             .finish()
     }
 }
@@ -165,27 +201,31 @@ impl PollBear {
     /// The handle must point at a live window (an `NSView` on macOS, an `HWND`
     /// on Windows) that outlives this call.
     pub unsafe fn attach_raw(handle: RawWindowHandle) -> Result<Self, Error> {
-        let visible = Arc::new(AtomicBool::new(false));
+        let flags = Arc::new(Flags::default());
         let panel = platform::Panel::attach(handle)?;
         let ui = panel.ui_thread();
-        let controller = Controller::new(panel, visible.clone());
+        let controller = Controller::new(panel, flags.clone());
         controller.surface().connect(Rc::downgrade(&controller));
 
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         CONTROLLERS.with(|all| all.borrow_mut().insert(id, controller));
         Ok(Self {
-            inner: Arc::new(Handle { id, ui, visible }),
+            inner: Arc::new(Handle { id, ui, flags }),
         })
     }
 
     /// Show a card now, in the bottom-right corner of the host window. It
     /// replaces any card already up.
+    ///
+    /// This is the direct way: no [`Rule`], no [`Limits`], and it works
+    /// while quiet. The card is still remembered, so the limits count it
+    /// when a rule next wants to ask.
     pub fn show(&self, survey: Survey) {
         self.on_ui(move |controller| controller.show(survey));
     }
 
-    /// Show a survey that came from a [`Source`], by its id. An unknown id
-    /// does nothing.
+    /// Show a survey that was added earlier, by its id, as [`PollBear::show`]
+    /// would. An unknown id does nothing.
     pub fn show_id(&self, id: impl Into<String>) {
         let id = id.into();
         self.on_ui(move |controller| {
@@ -195,7 +235,8 @@ impl PollBear {
         });
     }
 
-    /// Take the card away.
+    /// Take the card away. A card that a rule asked for and that is still
+    /// waiting out its delay is called off too.
     pub fn hide(&self) {
         self.on_ui(|controller| controller.hide());
     }
@@ -204,7 +245,98 @@ impl PollBear {
     /// a `show` or `hide` made a moment earlier, which has to travel to the
     /// UI thread first.
     pub fn is_visible(&self) -> bool {
-        self.inner.visible.load(Ordering::SeqCst)
+        self.inner.flags.visible.load(Ordering::SeqCst)
+    }
+
+    /// Add a survey. If it has a [`Rule`] (see [`Survey::when`]), PollBear
+    /// asks it when the rule allows; either way it can be shown with
+    /// [`PollBear::show_id`]. A survey whose id is already known is replaced.
+    pub fn add_survey(&self, survey: Survey) {
+        self.on_ui(move |controller| controller.add_surveys(vec![survey]));
+    }
+
+    /// Say that something just happened in the app, by a name of your own.
+    ///
+    /// PollBear counts it and, if a survey's [`Rule`] was waiting for it and
+    /// this is a good moment, asks that survey. One event asks at most one
+    /// survey: the first added whose rule allows it. Events are counted even
+    /// when no survey is waiting for them, so a rule added in a later
+    /// version starts with the history already there.
+    ///
+    /// To see why a card did or did not appear, run a debug build or set the
+    /// `POLLBEAR_DEBUG` environment variable: each decision is explained on
+    /// standard error.
+    pub fn track(&self, event: impl Into<String>) {
+        let event = event.into();
+        // Note the time here, where it happened, not when the UI thread
+        // gets to it.
+        let now = clock::now_ms();
+        self.on_ui(move |controller| controller.track(&event, now));
+    }
+
+    /// Say whether this is a bad moment for a card: during a recording, a
+    /// presentation, or anything the person should not be pulled out of.
+    ///
+    /// Going quiet takes down the card that is up and calls off one that is
+    /// on its way. While quiet, no rule asks anything; events are still
+    /// counted, but nothing is saved up to be asked afterwards.
+    /// [`PollBear::show`] still shows a card while quiet.
+    pub fn set_quiet(&self, quiet: bool) {
+        // Set here so that it holds from this instant, whichever thread
+        // this is. The UI thread only has to take the card down.
+        self.inner.flags.quiet.store(quiet, Ordering::SeqCst);
+        if quiet {
+            self.on_ui(|controller| controller.hide());
+        }
+    }
+
+    /// Whether the app has asked for quiet.
+    pub fn is_quiet(&self) -> bool {
+        self.inner.flags.quiet.load(Ordering::SeqCst)
+    }
+
+    /// Change the limits that hold for every survey together. The default
+    /// is at most one card a week.
+    pub fn set_limits(&self, limits: Limits) {
+        self.on_ui(move |controller| controller.set_limits(limits));
+    }
+
+    /// Remember across runs what has happened and what has been asked, in
+    /// the app's folder (see [`App::storage_dir`]). Call it once, at
+    /// startup, before the first [`PollBear::track`].
+    ///
+    /// Without this, PollBear remembers only until the app quits, and a
+    /// survey meant to be asked once comes back on the next run.
+    ///
+    /// If the folder cannot be used this returns the error, and from then
+    /// on no rule asks anything: asking again on every run would be worse
+    /// than not asking. [`PollBear::show`] still works.
+    pub fn remember(&self, app: &App) -> io::Result<()> {
+        let opened = app
+            .dir()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no data folder found for this app; pass one with App::storage_dir",
+                )
+            })
+            .and_then(|dir| memory::Store::open(&dir, clock::now_ms()));
+        match opened {
+            Ok((store, memory)) => {
+                self.on_ui(move |controller| controller.use_store(store, memory));
+                Ok(())
+            }
+            Err(e) => {
+                self.on_ui(|controller| controller.memory_failed());
+                Err(e)
+            }
+        }
+    }
+
+    /// Forget every count and everything that has been asked, as on a new
+    /// install. Useful while developing, or behind a reset in your settings.
+    pub fn forget(&self) {
+        self.on_ui(|controller| controller.forget());
     }
 
     /// Call `f` on the UI thread whenever someone answers or dismisses a
@@ -219,8 +351,8 @@ impl PollBear {
         self.on_ui(move |controller| controller.add_sink(sink));
     }
 
-    /// Make a source's surveys available to [`PollBear::show_id`]. The source
-    /// is read once, now; a survey whose id is already known is replaced.
+    /// Add every survey from a source, as [`PollBear::add_survey`] would. The
+    /// source is read once, now.
     pub fn add_source(&self, source: impl Source) {
         let surveys = source.surveys();
         self.on_ui(move |controller| controller.add_surveys(surveys));
@@ -259,6 +391,20 @@ impl PollBear {
                 f(&controller);
             }
         }));
+    }
+}
+
+/// Whether to explain decisions on standard error: always in a debug build,
+/// and in any build when `POLLBEAR_DEBUG` is set.
+fn verbose() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(debug_assertions) || std::env::var_os("POLLBEAR_DEBUG").is_some())
+}
+
+/// Tell the developer something, if they are listening.
+pub(crate) fn note(message: fmt::Arguments<'_>) {
+    if verbose() {
+        eprintln!("pollbear: {message}");
     }
 }
 

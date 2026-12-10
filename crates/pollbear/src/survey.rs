@@ -1,5 +1,5 @@
 //! The public vocabulary: what to ask, what came back, and the two seams
-//! (where surveys come from, where answers go).
+//! (where surveys come from, where answers go). When to ask is in `rules`.
 //!
 //! The structs and enums here are `#[non_exhaustive]` so that question types
 //! and fields can be added without breaking apps that already use them.
@@ -7,15 +7,21 @@
 
 use std::time::SystemTime;
 
+use crate::rules::Rule;
+
 /// One thing to ask.
 ///
 /// The `id` is stable and chosen by you. Results are grouped by it, so the
-/// wording of the question can change later without splitting them.
+/// wording of the question can change later without splitting them. It is
+/// also how PollBear remembers that this survey has been asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Survey {
     pub id: String,
     pub question: Question,
+    /// When PollBear may ask this on its own. Without a rule the survey is
+    /// only ever shown when the app says so.
+    pub rule: Option<Rule>,
 }
 
 impl Survey {
@@ -23,7 +29,22 @@ impl Survey {
         Self {
             id: id.into(),
             question,
+            rule: None,
         }
+    }
+
+    /// Let PollBear ask this on its own, when `rule` allows. Hand the survey
+    /// to [`PollBear::add_survey`](crate::PollBear::add_survey) afterwards.
+    ///
+    /// ```
+    /// use pollbear::{Rule, Survey};
+    /// let survey = Survey::choice("export-quality", "How was that export?", ["Bad", "Fine", "Good"])
+    ///     .when(Rule::on("export-finished").from_nth(3));
+    /// assert!(survey.rule.is_some());
+    /// ```
+    pub fn when(mut self, rule: Rule) -> Self {
+        self.rule = Some(rule);
+        self
     }
 
     /// A question with a row of one-click answers.
@@ -138,8 +159,8 @@ pub trait Sink: Send + 'static {
 
 /// Where surveys come from.
 ///
-/// A `Vec<Survey>` written in code is the source that exists today. Surveys
-/// from a source are shown by id with
+/// A `Vec<Survey>` written in code is the source that exists today. A survey
+/// from a source is asked when its rule allows, and can be shown by id with
 /// [`PollBear::show_id`](crate::PollBear::show_id).
 pub trait Source: Send + 'static {
     fn surveys(&self) -> Vec<Survey>;
@@ -161,6 +182,14 @@ mod tests {
         assert_eq!(survey.question.id, "q1");
         assert_eq!(survey.question.options(), ["Bad", "Good"]);
         assert_eq!(survey.question.with_id("first").id, "first");
+    }
+
+    #[test]
+    fn a_survey_has_no_rule_until_given_one() {
+        let survey = Survey::choice("a", "A?", ["Yes", "No"]);
+        assert_eq!(survey.rule, None);
+        let rule = Rule::on("export-finished").from_nth(3);
+        assert_eq!(survey.when(rule.clone()).rule, Some(rule));
     }
 
     #[test]

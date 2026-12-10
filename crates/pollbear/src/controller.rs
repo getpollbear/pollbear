@@ -1,25 +1,45 @@
 //! The card's behaviour, written once.
 //!
-//! The controller owns what is being asked, where the pointer is, and what a
-//! click does. A platform panel only draws what it is told and reports
-//! pointer movement back, so nothing here is written twice. Everything in
-//! this module runs on the UI thread.
+//! The controller owns what is being asked, where the pointer is, what a
+//! click does, and whether this is a moment to ask at all. A platform panel
+//! only draws what it is told and reports pointer movement back, so nothing
+//! here is written twice. Everything in this module runs on the UI thread.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
+use crate::clock::{now_ms, to_ms};
 use crate::guard::guard;
 use crate::layout::{self, Hit, Layout, Phase};
+use crate::memory::{self, FLUSH_AFTER, Memory, Notebook, Store};
 use crate::paint::{self, FontRole, Painter, Scene};
 use crate::platform::Panel;
+use crate::rules::{Limits, Moment, Rule, Skip};
 use crate::survey::{Answer, AnswerValue, Event, Sink, Survey};
 use crate::theme::Theme;
 
 /// How long the thank-you stays up before the card removes itself.
 const THANKS_MS: u64 = 1200;
+
+/// A delayed card whose timer is this late is not coming: the timer was
+/// lost. Its wait then stops counting as a card on its way, so that one lost
+/// timer cannot hold every rule back for the rest of the run.
+const WAIT_GRACE: Duration = Duration::from_secs(10);
+
+/// What a handle on any thread can read without a trip to the UI thread.
+#[derive(Debug, Default)]
+pub(crate) struct Flags {
+    /// A card is up.
+    pub visible: AtomicBool,
+    /// The app said this is a bad moment for a card.
+    pub quiet: AtomicBool,
+}
+
+/// Whether a survey gets asked, or why not.
+pub(crate) type Decision = Result<(), Skip>;
 
 /// What the controller needs from a platform panel.
 pub(crate) trait Surface {
@@ -42,8 +62,20 @@ struct State {
     hover: Option<Hit>,
     pressed: Option<Hit>,
     sinks: Vec<Box<dyn Sink>>,
-    /// Surveys that can be shown by id.
+    /// Surveys that can be shown by id, or asked by their rule.
     catalog: Vec<Survey>,
+    limits: Limits,
+    /// Set while a rule's card waits out its delay.
+    waiting: Option<Wait>,
+}
+
+/// A rule's card waiting out its delay.
+#[derive(Clone, Copy, Debug)]
+struct Wait {
+    /// Tells one wait from the next.
+    number: u64,
+    /// When its timer is due.
+    due: Instant,
 }
 
 pub(crate) struct Controller<S: Surface = Panel> {
@@ -51,12 +83,20 @@ pub(crate) struct Controller<S: Surface = Panel> {
     state: RefCell<State>,
     /// Bumped on every show and hide, so a stale timer can tell it is stale.
     generation: Cell<u64>,
-    /// Mirrors whether the card is up, readable from any thread.
-    visible: Arc<AtomicBool>,
+    flags: Arc<Flags>,
+    /// What has happened and been asked so far. Replaced when the app says
+    /// where to keep it.
+    notes: RefCell<Rc<RefCell<Notebook>>>,
+    /// Numbers each [`Wait`].
+    waits: Cell<u64>,
+    #[cfg(test)]
+    fixed_now: Cell<Option<u64>>,
+    #[cfg(test)]
+    fixed_roll: Cell<Option<f64>>,
 }
 
 impl<S: Surface + 'static> Controller<S> {
-    pub(crate) fn new(surface: S, visible: Arc<AtomicBool>) -> Rc<Self> {
+    pub(crate) fn new(surface: S, flags: Arc<Flags>) -> Rc<Self> {
         Rc::new(Self {
             surface,
             state: RefCell::new(State {
@@ -66,9 +106,17 @@ impl<S: Surface + 'static> Controller<S> {
                 pressed: None,
                 sinks: Vec::new(),
                 catalog: Vec::new(),
+                limits: Limits::default(),
+                waiting: None,
             }),
             generation: Cell::new(0),
-            visible,
+            flags,
+            notes: RefCell::new(Rc::new(RefCell::new(Notebook::unkept(now_ms())))),
+            waits: Cell::new(0),
+            #[cfg(test)]
+            fixed_now: Cell::new(None),
+            #[cfg(test)]
+            fixed_roll: Cell::new(None),
         })
     }
 
@@ -76,18 +124,12 @@ impl<S: Surface + 'static> Controller<S> {
         &self.surface
     }
 
-    /// Show `survey` now, replacing whatever card is up.
+    /// Show `survey` now, replacing whatever card is up. Rules and limits
+    /// are not consulted, but the card is remembered, so they count it.
     pub(crate) fn show(&self, survey: Survey) {
-        self.generation.set(self.generation.get() + 1);
-        let layout = self.measure(&survey, Phase::Question);
-        {
-            let mut state = self.state.borrow_mut();
-            state.survey = Some(survey);
-            state.layout = layout;
-            state.hover = None;
-            state.pressed = None;
-        }
-        self.present();
+        // Shown because the app said so: it goes up even if it cannot be
+        // remembered.
+        let _ = self.put_up(survey, false);
     }
 
     /// Show a survey from the catalog. Returns false if the id is unknown.
@@ -108,14 +150,16 @@ impl<S: Surface + 'static> Controller<S> {
         }
     }
 
+    /// Take the card away, and call off one that is waiting out its delay.
     pub(crate) fn hide(&self) {
         self.generation.set(self.generation.get() + 1);
         {
             let mut state = self.state.borrow_mut();
             state.hover = None;
             state.pressed = None;
+            state.waiting = None;
         }
-        if self.visible.swap(false, Ordering::SeqCst) {
+        if self.flags.visible.swap(false, Ordering::SeqCst) {
             self.surface.dismiss();
         }
     }
@@ -125,7 +169,7 @@ impl<S: Surface + 'static> Controller<S> {
     }
 
     /// Add surveys to the catalog. A survey with an id already present
-    /// replaces the old one.
+    /// replaces the old one, rule included.
     pub(crate) fn add_surveys(&self, surveys: Vec<Survey>) {
         let mut state = self.state.borrow_mut();
         for survey in surveys {
@@ -134,6 +178,123 @@ impl<S: Surface + 'static> Controller<S> {
                 None => state.catalog.push(survey),
             }
         }
+    }
+
+    pub(crate) fn set_limits(&self, limits: Limits) {
+        self.state.borrow_mut().limits = limits;
+    }
+
+    // --- When to ask ----------------------------------------------------
+
+    /// Something happened in the app. Count it and, if a survey was waiting
+    /// for it and this is a good moment, ask. What was decided is explained
+    /// on standard error when that is switched on.
+    pub(crate) fn track(self: &Rc<Self>, event: &str, now: u64) {
+        for (survey_id, decision) in self.decide(event, now) {
+            explain(&survey_id, &decision);
+        }
+    }
+
+    /// The working part of [`Controller::track`]. Returns the decision for
+    /// each survey that was waiting for `event`, in catalog order, up to and
+    /// including the one that is asked. One event asks at most one survey.
+    pub(crate) fn decide(self: &Rc<Self>, event: &str, now: u64) -> Vec<(String, Decision)> {
+        let (counted, arrange_flush) = {
+            let notes = self.notes();
+            let mut notes = notes.borrow_mut();
+            let counted = notes.memory.bump(event);
+            (counted, counted && notes.touch(Instant::now()))
+        };
+        if arrange_flush {
+            self.flush_later();
+        }
+        if !counted {
+            crate::note(format_args!(
+                "too many different events to remember, so {event:?} is not counted"
+            ));
+        }
+
+        let waiting_for_it: Vec<Survey> = self
+            .state
+            .borrow()
+            .catalog
+            .iter()
+            .filter(|survey| {
+                survey
+                    .rule
+                    .as_ref()
+                    .is_some_and(|rule| rule.event() == event)
+            })
+            .cloned()
+            .collect();
+
+        let mut decisions = Vec::new();
+        for survey in waiting_for_it {
+            let Some(rule) = survey.rule.clone() else {
+                continue;
+            };
+            let id = survey.id.clone();
+            // Chance is rolled last, so it is only spent on a moment that
+            // would otherwise have been used.
+            let decision = self
+                .allows(&rule, &id, now)
+                .and_then(|()| {
+                    if rule.wins(self.roll()) {
+                        Ok(())
+                    } else {
+                        Err(Skip::Chance)
+                    }
+                })
+                .and_then(|()| self.ask(survey, rule));
+            let asked = decision.is_ok();
+            decisions.push((id, decision));
+            if asked {
+                break;
+            }
+        }
+        decisions
+    }
+
+    /// Keep what is remembered in `store` from now on, starting from the
+    /// `memory` just read from it.
+    pub(crate) fn use_store(&self, store: Store, memory: Memory) {
+        let kept = memory::share(store, memory);
+        let current = self.notes();
+        if Rc::ptr_eq(&kept, &current) {
+            return;
+        }
+        {
+            let current = current.borrow();
+            // What happened in this run before the app said where to
+            // remember still counts.
+            if !current.is_kept() && !current.has_failed() && !current.memory.is_empty() {
+                let mut kept = kept.borrow_mut();
+                kept.memory.absorb(&current.memory);
+                kept.save();
+            }
+        }
+        *self.notes.borrow_mut() = kept;
+    }
+
+    /// The app's folder could not be used. From here on no rule asks:
+    /// without a memory, "once" would mean once per run.
+    pub(crate) fn memory_failed(&self) {
+        *self.notes.borrow_mut() = Rc::new(RefCell::new(Notebook::failed(self.now())));
+    }
+
+    /// Forget every count and everything that was asked.
+    pub(crate) fn forget(&self) {
+        let notes = self.notes();
+        let mut notes = notes.borrow_mut();
+        notes.memory = Memory::new(self.now());
+        notes.save();
+    }
+
+    /// Remember for this run only, starting from nothing, and leave any
+    /// file alone. The self-test uses this so that it never writes to disk.
+    #[cfg(any(test, feature = "selftest"))]
+    pub(crate) fn detach_memory(&self) {
+        *self.notes.borrow_mut() = Rc::new(RefCell::new(Notebook::unkept(self.now())));
     }
 
     // --- Called by the platform panel -----------------------------------
@@ -188,7 +349,7 @@ impl<S: Surface + 'static> Controller<S> {
         };
         if let Some(layout) = layout {
             self.state.borrow_mut().layout = layout;
-            if self.visible.load(Ordering::SeqCst) {
+            if self.flags.visible.load(Ordering::SeqCst) {
                 self.present();
             }
         }
@@ -207,6 +368,131 @@ impl<S: Surface + 'static> Controller<S> {
 
     // --- Internals ------------------------------------------------------
 
+    fn notes(&self) -> Rc<RefCell<Notebook>> {
+        self.notes.borrow().clone()
+    }
+
+    /// The time, in milliseconds since 1970.
+    fn now(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(now) = self.fixed_now.get() {
+            return now;
+        }
+        now_ms()
+    }
+
+    /// A number from 0 up to (not including) 1, for a rule's chance.
+    fn roll(&self) -> f64 {
+        #[cfg(test)]
+        if let Some(roll) = self.fixed_roll.get() {
+            return roll;
+        }
+        crate::random::unit()
+    }
+
+    /// Whether `rule` lets `survey_id` be asked at `now`, chance aside.
+    fn allows(&self, rule: &Rule, survey_id: &str, now: u64) -> Decision {
+        let notes = self.notes();
+        let notes = notes.borrow();
+        let state = self.state.borrow();
+        rule.allows(
+            survey_id,
+            &Moment {
+                memory: &notes.memory,
+                limits: &state.limits,
+                now,
+                quiet: self.flags.quiet.load(Ordering::SeqCst),
+                memory_failed: notes.has_failed(),
+                card_up: self.flags.visible.load(Ordering::SeqCst)
+                    || state
+                        .waiting
+                        .is_some_and(|wait| Instant::now() < wait.due + WAIT_GRACE),
+            },
+        )
+    }
+
+    /// A rule said yes: show the card, now or after the rule's delay.
+    fn ask(self: &Rc<Self>, survey: Survey, rule: Rule) -> Decision {
+        let delay = rule.delay_ms();
+        if delay == 0 {
+            return self.put_up(survey, true);
+        }
+
+        let number = self.waits.get() + 1;
+        self.waits.set(number);
+        self.state.borrow_mut().waiting = Some(Wait {
+            number,
+            due: Instant::now() + Duration::from_millis(delay),
+        });
+        let weak = Rc::downgrade(self);
+        self.surface.after(
+            delay,
+            Box::new(move || {
+                let Some(controller) = weak.upgrade() else {
+                    return;
+                };
+                // Shown, hidden or replaced meanwhile: this wait is off.
+                let current = controller.state.borrow().waiting.map(|wait| wait.number);
+                if current != Some(number) {
+                    return;
+                }
+                controller.state.borrow_mut().waiting = None;
+                // Things may have changed during the wait, so look again.
+                let id = survey.id.clone();
+                let decision = controller
+                    .allows(&rule, &id, controller.now())
+                    .and_then(|()| controller.put_up(survey, true));
+                if decision.is_err() {
+                    explain(&id, &decision);
+                }
+            }),
+        );
+        Ok(())
+    }
+
+    /// Remember that `survey` is being shown, then show it.
+    ///
+    /// A card that a rule asked for is shown only once that is safely
+    /// written down. If it cannot be, the card stays away: asking again on
+    /// every run would be worse than not asking.
+    fn put_up(&self, survey: Survey, by_rule: bool) -> Decision {
+        {
+            let notes = self.notes();
+            let mut notes = notes.borrow_mut();
+            notes.memory.record_shown(&survey.id, self.now());
+            notes.save();
+            if by_rule && notes.has_failed() {
+                return Err(Skip::MemoryFailed);
+            }
+        }
+
+        self.generation.set(self.generation.get() + 1);
+        let layout = self.measure(&survey, Phase::Question);
+        {
+            let mut state = self.state.borrow_mut();
+            state.survey = Some(survey);
+            state.layout = layout;
+            state.hover = None;
+            state.pressed = None;
+            state.waiting = None;
+        }
+        self.present();
+        Ok(())
+    }
+
+    /// Arrange for counts to be written a moment from now.
+    fn flush_later(&self) {
+        let notes = Rc::downgrade(&self.notes());
+        self.surface.after(
+            to_ms(FLUSH_AFTER),
+            Box::new(move || {
+                if let Some(notes) = notes.upgrade() {
+                    notes.borrow_mut().flush();
+                }
+            }),
+        );
+    }
+
     fn measure(&self, survey: &Survey, phase: Phase) -> Layout {
         layout::compute(&survey.question, phase, &|text, max_width| {
             self.surface
@@ -219,7 +505,7 @@ impl<S: Surface + 'static> Controller<S> {
             let state = self.state.borrow();
             (state.layout.width, state.layout.height)
         };
-        self.visible.store(true, Ordering::SeqCst);
+        self.flags.visible.store(true, Ordering::SeqCst);
         self.surface.present(width, height);
     }
 
@@ -279,6 +565,15 @@ impl<S: Surface + 'static> Controller<S> {
                     }),
                 );
 
+                // An answered survey may never need asking again, so this
+                // is written down before anyone is told.
+                {
+                    let notes = self.notes();
+                    let mut notes = notes.borrow_mut();
+                    notes.memory.record_answered(&survey.id);
+                    notes.save();
+                }
+
                 self.emit(Event::Answered(Answer {
                     survey_id: survey.id,
                     question_id: survey.question.id,
@@ -304,11 +599,25 @@ impl<S: Surface + 'static> Controller<S> {
     }
 }
 
+/// Say on standard error what was decided, when that is switched on.
+fn explain(survey_id: &str, decision: &Decision) {
+    match decision {
+        Ok(()) => crate::note(format_args!("asking {survey_id:?}")),
+        Err(skip) => crate::note(format_args!("not asking {survey_id:?}: {skip}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::guard::quietly;
+    use crate::rules::days;
+    use crate::testing::Scratch;
     use std::sync::Mutex;
+
+    /// A fixed starting time, in milliseconds since 1970.
+    const T0: u64 = 1_800_000_000_000;
+    const DAY: u64 = 86_400_000;
 
     /// A delay in milliseconds and what to run after it.
     type Timer = (u64, Box<dyn FnOnce()>);
@@ -347,23 +656,85 @@ mod tests {
                 f();
             }
         }
+
+        /// The delays of the timers that have not fired yet.
+        fn pending(&self) -> Vec<u64> {
+            self.timers.borrow().iter().map(|(ms, _)| *ms).collect()
+        }
     }
 
     struct Fixture {
         controller: Rc<Controller<FakeSurface>>,
-        visible: Arc<AtomicBool>,
+        flags: Arc<Flags>,
         events: Arc<Mutex<Vec<Event>>>,
     }
 
+    impl Fixture {
+        fn visible(&self) -> bool {
+            self.flags.visible.load(Ordering::SeqCst)
+        }
+
+        /// The id of the survey on the card, if a card is up.
+        fn showing(&self) -> Option<String> {
+            let state = self.controller.state.borrow();
+            state
+                .survey
+                .as_ref()
+                .filter(|_| self.visible())
+                .map(|survey| survey.id.clone())
+        }
+
+        fn set_now(&self, now: u64) {
+            self.controller.fixed_now.set(Some(now));
+        }
+
+        /// What the app's handle does when the app asks for quiet.
+        fn set_quiet(&self, quiet: bool) {
+            self.flags.quiet.store(quiet, Ordering::SeqCst);
+            if quiet {
+                self.controller.hide();
+            }
+        }
+
+        /// Track `event` at `now`, and return the survey that was asked.
+        fn track(&self, event: &str, now: u64) -> Option<String> {
+            self.set_now(now);
+            self.controller
+                .decide(event, now)
+                .into_iter()
+                .find(|(_, decision)| decision.is_ok())
+                .map(|(id, _)| id)
+        }
+
+        /// Track `event` at `now`, and return why `survey` was not asked.
+        fn refusal(&self, event: &str, survey: &str, now: u64) -> Option<Skip> {
+            self.set_now(now);
+            self.controller
+                .decide(event, now)
+                .into_iter()
+                .find(|(id, _)| id == survey)
+                .and_then(|(_, decision)| decision.err())
+        }
+
+        /// Keep this card's memory in `scratch`, as `PollBear::remember` does.
+        fn remember_in(&self, scratch: &Scratch) {
+            let (store, memory) = Store::open(&scratch.0, self.controller.now()).unwrap();
+            self.controller.use_store(store, memory);
+        }
+    }
+
+    /// A card with no limits and the clock at `T0`.
     fn fixture() -> Fixture {
-        let visible = Arc::new(AtomicBool::new(false));
-        let controller = Controller::new(FakeSurface::default(), visible.clone());
+        let flags = Arc::new(Flags::default());
+        let controller = Controller::new(FakeSurface::default(), flags.clone());
+        controller.fixed_now.set(Some(T0));
+        controller.set_limits(Limits::none());
         let events = Arc::new(Mutex::new(Vec::new()));
         let log = events.clone();
         controller.add_sink(Box::new(Recorder(log)));
         Fixture {
             controller,
-            visible,
+            flags,
             events,
         }
     }
@@ -390,17 +761,26 @@ mod tests {
         )
     }
 
+    /// A survey asked by `rule`.
+    fn asked_by(id: &str, rule: Rule) -> Survey {
+        Survey::choice(id, "A question?", ["No", "Yes"]).when(rule)
+    }
+
     fn click(controller: &Rc<Controller<FakeSurface>>, hit: Hit) {
         let (x, y) = controller.rect_of(hit).expect("control exists").center();
         controller.pointer_down(x, y);
         controller.pointer_up(x, y);
     }
 
+    fn history(scratch: &Scratch) -> String {
+        std::fs::read_to_string(scratch.0.join("history.txt")).unwrap()
+    }
+
     #[test]
     fn show_presents_the_card_at_its_measured_size() {
         let f = fixture();
         f.controller.show(survey());
-        assert!(f.visible.load(Ordering::SeqCst));
+        assert!(f.visible());
         assert_eq!(*f.controller.surface().presented.borrow(), [(300.0, 82.0)]);
     }
 
@@ -428,12 +808,11 @@ mod tests {
         // The thank-you is a smaller card, still on screen.
         let surface = f.controller.surface();
         assert_eq!(surface.presented.borrow().last(), Some(&(300.0, 44.0)));
-        assert!(f.visible.load(Ordering::SeqCst));
-        assert_eq!(surface.timers.borrow().len(), 1);
-        assert_eq!(surface.timers.borrow()[0].0, THANKS_MS);
+        assert!(f.visible());
+        assert_eq!(surface.pending(), [THANKS_MS]);
 
         surface.fire_timers();
-        assert!(!f.visible.load(Ordering::SeqCst));
+        assert!(!f.visible());
         assert_eq!(surface.dismissed.get(), 1);
     }
 
@@ -459,7 +838,7 @@ mod tests {
                 survey_id: "export-quality".to_owned()
             }]
         );
-        assert!(!f.visible.load(Ordering::SeqCst));
+        assert!(!f.visible());
         assert!(f.controller.surface().timers.borrow().is_empty());
     }
 
@@ -472,7 +851,7 @@ mod tests {
         f.controller.pointer_down(x, y);
         f.controller.pointer_up(x2, y2);
         assert!(f.events.lock().unwrap().is_empty());
-        assert!(f.visible.load(Ordering::SeqCst));
+        assert!(f.visible());
     }
 
     #[test]
@@ -496,7 +875,7 @@ mod tests {
         // A new card is shown before the first thank-you timer fires.
         f.controller.show(survey());
         f.controller.surface().fire_timers();
-        assert!(f.visible.load(Ordering::SeqCst));
+        assert!(f.visible());
         assert_eq!(f.controller.surface().dismissed.get(), 0);
     }
 
@@ -516,7 +895,7 @@ mod tests {
         assert_eq!(late.lock().unwrap().len(), 1);
         // The card carried on to its thank-you and can still be hidden.
         f.controller.surface().fire_timers();
-        assert!(!f.visible.load(Ordering::SeqCst));
+        assert!(!f.visible());
     }
 
     #[test]
@@ -542,7 +921,7 @@ mod tests {
 
         // The follow-up is up, and the first card's timer must not hide it.
         f.controller.surface().fire_timers();
-        assert!(f.visible.load(Ordering::SeqCst));
+        assert!(f.visible());
         click(&f.controller, Hit::Option(1));
         let ids: Vec<String> = f
             .events
@@ -559,7 +938,7 @@ mod tests {
         let f = fixture();
         f.controller.add_surveys(vec![survey()]);
         assert!(!f.controller.show_id("missing"));
-        assert!(!f.visible.load(Ordering::SeqCst));
+        assert!(!f.visible());
 
         f.controller.add_surveys(vec![Survey::choice(
             "export-quality",
@@ -588,5 +967,446 @@ mod tests {
         f.controller.show(survey());
         f.controller.relayout();
         assert_eq!(f.controller.surface().presented.borrow().len(), 2);
+    }
+
+    // --- When to ask ----------------------------------------------------
+
+    #[test]
+    fn a_rule_asks_on_the_nth_time_its_event_happens() {
+        let f = fixture();
+        f.controller.add_surveys(vec![asked_by(
+            "export-quality",
+            Rule::on("export-finished").from_nth(3),
+        )]);
+
+        assert_eq!(
+            f.refusal("export-finished", "export-quality", T0),
+            Some(Skip::NotYet { seen: 1, needed: 3 })
+        );
+        assert_eq!(f.track("export-finished", T0), None);
+        assert!(!f.visible());
+
+        assert_eq!(
+            f.track("export-finished", T0).as_deref(),
+            Some("export-quality")
+        );
+        assert_eq!(f.showing().as_deref(), Some("export-quality"));
+    }
+
+    #[test]
+    fn an_event_no_survey_waits_for_is_still_counted() {
+        let f = fixture();
+        for _ in 0..3 {
+            assert_eq!(f.track("export-finished", T0), None);
+        }
+        // The survey arrives later, in an update say, and the history is
+        // already there for it.
+        f.controller.add_surveys(vec![asked_by(
+            "late",
+            Rule::on("export-finished").from_nth(4),
+        )]);
+        assert_eq!(f.track("export-finished", T0).as_deref(), Some("late"));
+    }
+
+    #[test]
+    fn a_survey_without_a_rule_is_never_asked_on_its_own() {
+        let f = fixture();
+        f.controller.add_surveys(vec![survey()]);
+        assert_eq!(f.track("export-finished", T0), None);
+        assert!(f.controller.decide("export-finished", T0).is_empty());
+        assert!(!f.visible());
+    }
+
+    #[test]
+    fn one_event_asks_at_most_one_survey() {
+        let f = fixture();
+        f.controller.add_surveys(vec![
+            asked_by("first", Rule::on("export-finished")),
+            asked_by("second", Rule::on("export-finished")),
+        ]);
+
+        let decisions = f.controller.decide("export-finished", T0);
+        assert_eq!(decisions, [("first".to_owned(), Ok(()))]);
+        assert_eq!(f.showing().as_deref(), Some("first"));
+
+        // While that card is up, the next event asks nothing.
+        assert_eq!(
+            f.refusal("export-finished", "second", T0),
+            Some(Skip::CardUp)
+        );
+
+        // Once it is gone, the second survey gets its turn.
+        click(&f.controller, Hit::Close);
+        assert_eq!(
+            f.controller.decide("export-finished", T0),
+            [
+                ("first".to_owned(), Err(Skip::AskedBefore)),
+                ("second".to_owned(), Ok(())),
+            ]
+        );
+        assert_eq!(f.showing().as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn a_delayed_card_waits_then_shows() {
+        let f = fixture();
+        f.controller.add_surveys(vec![asked_by(
+            "export-quality",
+            Rule::on("export-finished").delay(Duration::from_secs(2)),
+        )]);
+
+        assert_eq!(
+            f.track("export-finished", T0).as_deref(),
+            Some("export-quality")
+        );
+        assert!(!f.visible(), "the card waits out its delay");
+        assert_eq!(f.controller.surface().pending(), [2_000]);
+
+        // Nothing else is asked while it is on its way.
+        f.controller
+            .add_surveys(vec![asked_by("other", Rule::on("import-finished"))]);
+        assert_eq!(
+            f.refusal("import-finished", "other", T0),
+            Some(Skip::CardUp)
+        );
+
+        f.controller.surface().fire_timers();
+        assert_eq!(f.showing().as_deref(), Some("export-quality"));
+    }
+
+    #[test]
+    fn a_delayed_card_is_called_off_by_hide() {
+        let f = fixture();
+        f.controller.add_surveys(vec![asked_by(
+            "export-quality",
+            Rule::on("export-finished").delay(Duration::from_secs(2)),
+        )]);
+        f.track("export-finished", T0);
+        f.controller.hide();
+        f.controller.surface().fire_timers();
+        assert!(!f.visible());
+        // It was never shown, so it is still to be asked.
+        assert_eq!(
+            f.track("export-finished", T0).as_deref(),
+            Some("export-quality")
+        );
+    }
+
+    #[test]
+    fn a_delayed_card_gives_way_to_one_the_app_shows() {
+        let f = fixture();
+        f.controller.add_surveys(vec![asked_by(
+            "by-rule",
+            Rule::on("export-finished").delay(Duration::from_secs(2)),
+        )]);
+        f.track("export-finished", T0);
+        f.controller.show(survey());
+        f.controller.surface().fire_timers();
+        assert_eq!(f.showing().as_deref(), Some("export-quality"));
+    }
+
+    #[test]
+    fn a_delayed_card_stays_away_if_the_app_went_quiet_meanwhile() {
+        let f = fixture();
+        f.controller.add_surveys(vec![asked_by(
+            "export-quality",
+            Rule::on("export-finished").delay(Duration::from_secs(2)),
+        )]);
+        f.track("export-finished", T0);
+        // Only the flag, without the hide that normally goes with it: the
+        // wait itself has to look again before showing.
+        f.flags.quiet.store(true, Ordering::SeqCst);
+        f.controller.surface().fire_timers();
+        assert!(!f.visible());
+    }
+
+    #[test]
+    fn a_delayed_card_whose_timer_was_lost_does_not_block_the_rest_for_ever() {
+        let f = fixture();
+        f.controller
+            .add_surveys(vec![asked_by("by-rule", Rule::on("export-finished"))]);
+        // A wait whose timer should have fired long ago and never did. (A
+        // machine that has only just started cannot go back that far.)
+        let Some(long_ago) = Instant::now().checked_sub(WAIT_GRACE + Duration::from_secs(1)) else {
+            return;
+        };
+        f.controller.state.borrow_mut().waiting = Some(Wait {
+            number: 99,
+            due: long_ago,
+        });
+        assert_eq!(f.track("export-finished", T0).as_deref(), Some("by-rule"));
+    }
+
+    #[test]
+    fn quiet_takes_the_card_down_and_holds_rules_back() {
+        let f = fixture();
+        f.controller.add_surveys(vec![
+            asked_by("first", Rule::on("export-finished")),
+            asked_by("second", Rule::on("import-finished")),
+        ]);
+        f.track("export-finished", T0);
+        assert!(f.visible());
+
+        f.set_quiet(true);
+        assert!(!f.visible());
+        assert_eq!(
+            f.refusal("import-finished", "second", T0),
+            Some(Skip::Quiet)
+        );
+        assert!(!f.visible());
+        // Nobody closed the card, so nobody is told it was dismissed.
+        assert!(f.events.lock().unwrap().is_empty());
+
+        // What happened during the quiet still counts afterwards.
+        f.set_quiet(false);
+        assert_eq!(f.track("import-finished", T0).as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn a_card_the_app_shows_counts_towards_the_gap() {
+        let f = fixture();
+        f.controller.set_limits(Limits::default());
+        f.controller
+            .add_surveys(vec![asked_by("by-rule", Rule::on("export-finished"))]);
+
+        f.controller.show(survey());
+        click(&f.controller, Hit::Close);
+        assert_eq!(
+            f.refusal("export-finished", "by-rule", T0 + 2 * DAY),
+            Some(Skip::GapNotOver { wait: days(5) })
+        );
+        assert_eq!(
+            f.track("export-finished", T0 + 7 * DAY).as_deref(),
+            Some("by-rule")
+        );
+    }
+
+    #[test]
+    fn until_answered_comes_back_after_a_close_but_not_after_an_answer() {
+        let f = fixture();
+        f.controller.add_surveys(vec![asked_by(
+            "how-did-you-hear",
+            Rule::on("app-opened").until_answered(days(3)),
+        )]);
+
+        assert!(f.track("app-opened", T0).is_some());
+        click(&f.controller, Hit::Close);
+        assert_eq!(
+            f.refusal("app-opened", "how-did-you-hear", T0 + DAY),
+            Some(Skip::AskedRecently { wait: days(2) })
+        );
+
+        assert!(f.track("app-opened", T0 + 3 * DAY).is_some());
+        click(&f.controller, Hit::Option(1));
+        f.controller.surface().fire_timers();
+        assert_eq!(
+            f.refusal("app-opened", "how-did-you-hear", T0 + 300 * DAY),
+            Some(Skip::Answered)
+        );
+    }
+
+    #[test]
+    fn repeat_every_brings_a_survey_back() {
+        let f = fixture();
+        f.controller.add_surveys(vec![asked_by(
+            "mood",
+            Rule::on("app-opened").repeat_every(days(90)),
+        )]);
+        assert!(f.track("app-opened", T0).is_some());
+        click(&f.controller, Hit::Option(0));
+        f.controller.surface().fire_timers();
+        assert_eq!(f.track("app-opened", T0 + 30 * DAY), None);
+        assert!(f.track("app-opened", T0 + 90 * DAY).is_some());
+    }
+
+    #[test]
+    fn chance_decides_only_when_everything_else_allows() {
+        let f = fixture();
+        f.controller.add_surveys(vec![asked_by(
+            "mood",
+            Rule::on("app-opened").from_nth(2).chance(0.5),
+        )]);
+
+        // Too early: the reason is the count, whatever the roll.
+        f.controller.fixed_roll.set(Some(0.9));
+        assert_eq!(
+            f.refusal("app-opened", "mood", T0),
+            Some(Skip::NotYet { seen: 1, needed: 2 })
+        );
+        assert_eq!(f.refusal("app-opened", "mood", T0), Some(Skip::Chance));
+        f.controller.fixed_roll.set(Some(0.1));
+        assert_eq!(f.track("app-opened", T0).as_deref(), Some("mood"));
+    }
+
+    #[test]
+    fn what_was_asked_is_still_known_after_a_restart() {
+        let scratch = Scratch::new("controller-restart");
+        let rule = || Rule::on("export-finished").from_nth(2);
+
+        {
+            let first_run = fixture();
+            first_run.remember_in(&scratch);
+            first_run
+                .controller
+                .add_surveys(vec![asked_by("export-quality", rule())]);
+            first_run.track("export-finished", T0);
+            assert!(first_run.track("export-finished", T0).is_some());
+            // The showing is on disk before the card is even answered.
+            assert!(history(&scratch).contains(&format!("asked\t1\t{T0}\t0\texport-quality\n")));
+            click(&first_run.controller, Hit::Option(1));
+            assert!(history(&scratch).contains(&format!("asked\t1\t{T0}\t1\texport-quality\n")));
+        }
+
+        let second_run = fixture();
+        second_run.remember_in(&scratch);
+        second_run
+            .controller
+            .add_surveys(vec![asked_by("export-quality", rule())]);
+        assert_eq!(
+            second_run.refusal("export-finished", "export-quality", T0 + 30 * DAY),
+            Some(Skip::AskedBefore)
+        );
+        assert!(!second_run.visible());
+        // The count carried over too: two from the first run and one now.
+        second_run.controller.surface().fire_timers();
+        assert!(history(&scratch).contains("event\t3\texport-finished\n"));
+    }
+
+    #[test]
+    fn counts_reach_the_disk_a_moment_later() {
+        let scratch = Scratch::new("controller-flush");
+        let f = fixture();
+        f.remember_in(&scratch);
+
+        f.track("export-finished", T0);
+        f.track("export-finished", T0);
+        f.track("import-finished", T0);
+        assert_eq!(
+            f.controller.surface().pending(),
+            [1_000],
+            "one write is arranged for all three"
+        );
+        assert!(!history(&scratch).contains("event"));
+
+        f.controller.surface().fire_timers();
+        let text = history(&scratch);
+        assert!(text.contains("event\t2\texport-finished\n"));
+        assert!(text.contains("event\t1\timport-finished\n"));
+    }
+
+    #[test]
+    fn without_a_usable_folder_rules_stay_silent_but_show_still_works() {
+        let f = fixture();
+        f.controller
+            .add_surveys(vec![asked_by("by-rule", Rule::on("export-finished"))]);
+        f.controller.memory_failed();
+
+        assert_eq!(
+            f.refusal("export-finished", "by-rule", T0),
+            Some(Skip::MemoryFailed)
+        );
+        assert!(!f.visible());
+
+        f.controller.show(survey());
+        assert_eq!(f.showing().as_deref(), Some("export-quality"));
+    }
+
+    #[test]
+    fn a_rule_does_not_show_a_card_it_cannot_remember_showing() {
+        let scratch = Scratch::new("controller-unwritable");
+        let dir = scratch.0.join("pollbear");
+        let f = fixture();
+        let (store, memory) = Store::open(&dir, T0).unwrap();
+        f.controller.use_store(store, memory);
+        f.controller
+            .add_surveys(vec![asked_by("by-rule", Rule::on("export-finished"))]);
+
+        // The folder disappears under the app.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            f.refusal("export-finished", "by-rule", T0),
+            Some(Skip::MemoryFailed)
+        );
+        assert!(!f.visible());
+    }
+
+    #[test]
+    fn what_happened_before_remembering_still_counts() {
+        let scratch = Scratch::new("controller-absorb");
+        let f = fixture();
+        f.track("export-finished", T0);
+        f.track("export-finished", T0);
+        f.controller.show(survey());
+
+        f.remember_in(&scratch);
+        let text = history(&scratch);
+        assert!(text.contains("event\t2\texport-finished\n"));
+        assert!(text.contains(&format!("asked\t1\t{T0}\t0\texport-quality\n")));
+
+        // Remembering in the same folder again must not count it all twice.
+        f.remember_in(&scratch);
+        f.track("export-finished", T0);
+        f.controller.surface().fire_timers();
+        assert!(history(&scratch).contains("event\t3\texport-finished\n"));
+    }
+
+    #[test]
+    fn two_cards_in_one_app_share_what_they_remember() {
+        let scratch = Scratch::new("controller-shared");
+        let main_window = fixture();
+        let other_window = fixture();
+        main_window.remember_in(&scratch);
+        other_window.remember_in(&scratch);
+        other_window.controller.set_limits(Limits::default());
+        other_window
+            .controller
+            .add_surveys(vec![asked_by("by-rule", Rule::on("export-finished"))]);
+
+        // A card goes up in one window. The other window knows, and keeps
+        // the gap.
+        main_window.controller.show(survey());
+        assert_eq!(
+            other_window.refusal("export-finished", "by-rule", T0 + DAY),
+            Some(Skip::GapNotOver { wait: days(6) })
+        );
+        // Counts from both windows land in the one file.
+        main_window.track("export-finished", T0 + DAY);
+        main_window.controller.surface().fire_timers();
+        other_window.controller.surface().fire_timers();
+        assert!(history(&scratch).contains("event\t2\texport-finished\n"));
+    }
+
+    #[test]
+    fn forgetting_starts_over() {
+        let scratch = Scratch::new("controller-forget");
+        let f = fixture();
+        f.remember_in(&scratch);
+        f.controller
+            .add_surveys(vec![asked_by("by-rule", Rule::on("export-finished"))]);
+        assert!(f.track("export-finished", T0).is_some());
+        click(&f.controller, Hit::Close);
+        assert_eq!(f.track("export-finished", T0), None);
+
+        f.controller.forget();
+        assert_eq!(
+            history(&scratch),
+            format!("pollbear-history 1\nfirst\t{T0}\n")
+        );
+        assert_eq!(f.track("export-finished", T0).as_deref(), Some("by-rule"));
+    }
+
+    #[test]
+    fn detaching_leaves_the_file_alone() {
+        let scratch = Scratch::new("controller-detach");
+        let f = fixture();
+        f.remember_in(&scratch);
+        f.controller.detach_memory();
+        f.controller.show(survey());
+        f.track("export-finished", T0);
+        f.controller.surface().fire_timers();
+        assert_eq!(
+            history(&scratch),
+            format!("pollbear-history 1\nfirst\t{T0}\n")
+        );
     }
 }

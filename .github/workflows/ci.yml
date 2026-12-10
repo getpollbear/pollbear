@@ -36,12 +36,12 @@ jobs:
       - name: Toolchain
         run: rustup update stable && rustup default stable
 
-      # Twice: as an app would build it, and with everything compiled in. The
-      # second run sends real requests through the system's networking to a
-      # server on the loopback address, which is the only place the Windows
-      # sender gets exercised.
+      # The library twice: as an app would build it, and with everything
+      # compiled in. The second run sends real requests through the system's
+      # networking to a server on the loopback address, which is the only
+      # place the Windows sender gets exercised. Then the C interface.
       - name: Unit tests
-        run: cargo test -p pollbear && cargo test -p pollbear --features http,selftest
+        run: cargo test -p pollbear && cargo test -p pollbear --features http,selftest && cargo test -p pollbear-ffi
 
       # One build for every host. The self-test steps run the binaries it
       # produces directly: `cargo run -p <one host>` would resolve features
@@ -124,3 +124,10 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         timeout-minutes: 5
         run: hosts/swift/build.sh selftest
+
+      # Two runs of the SwiftUI host: the second checks that what the first
+      # one asked is still known after a restart.
+      - name: Rules through the C interface
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        timeout-minutes: 5
+        run: hosts/swift/build.sh rules

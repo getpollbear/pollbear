@@ -3,10 +3,10 @@
 //!
 //! ```no_run
 //! # fn demo(bear: &pollbear::PollBear) -> Result<(), pollbear::http::StartError> {
-//! use pollbear::http::{self, App};
+//! use pollbear::{App, http};
 //!
 //! let app = App::new("com.example.editor", env!("CARGO_PKG_VERSION"));
-//! bear.add_sink(http::supabase("https://abcdefgh.supabase.co", "sb_publishable_...").start(app)?);
+//! bear.add_sink(http::supabase("https://abcdefgh.supabase.co", "sb_publishable_...").start(&app)?);
 //! # Ok(())
 //! # }
 //! ```
@@ -47,7 +47,7 @@ mod system {
     }
 }
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime};
 use std::{fmt, fs, io, thread};
@@ -56,28 +56,12 @@ pub use outbox::DeliveryError;
 use outbox::{Endpoint, ErrorCallback, Outbox, Pass, backoff};
 use transport::Transport;
 
+use crate::App;
+use crate::random::uuid_v4;
 use crate::survey::{Event, Sink};
 
 /// The Supabase table answers go to unless [`Builder::table`] says otherwise.
 pub const DEFAULT_TABLE: &str = "pollbear_responses";
-
-/// Which app the answers come from.
-#[derive(Clone, Debug)]
-pub struct App {
-    id: String,
-    version: String,
-}
-
-impl App {
-    /// `id` names the app (a reverse-DNS id works well) and decides where the
-    /// queue lives on disk. `version` is stored with every answer.
-    pub fn new(id: impl Into<String>, version: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            version: version.into(),
-        }
-    }
-}
 
 /// Send every answer as a JSON `POST` to `url`.
 pub fn webhook(url: impl Into<String>) -> Builder {
@@ -115,7 +99,6 @@ enum Target {
 pub struct Builder {
     target: Target,
     headers: Vec<(String, String)>,
-    storage_dir: Option<PathBuf>,
     on_error: Option<ErrorCallback>,
     timeout: Duration,
     retry_base: Duration,
@@ -128,7 +111,6 @@ impl Builder {
         Self {
             target,
             headers: Vec::new(),
-            storage_dir: None,
             on_error: None,
             timeout: Duration::from_secs(20),
             retry_base: Duration::from_secs(2),
@@ -152,12 +134,6 @@ impl Builder {
         self
     }
 
-    /// Keep the queue in `dir` instead of the app's own data folder.
-    pub fn storage_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.storage_dir = Some(dir.into());
-        self
-    }
-
     /// Call `f` when an answer is refused, the server cannot be reached, or
     /// the queue cannot be written. It runs on PollBear's sending thread.
     pub fn on_error(mut self, f: impl FnMut(&DeliveryError) + Send + 'static) -> Self {
@@ -166,13 +142,11 @@ impl Builder {
     }
 
     /// Open the queue and start the sending thread. Anything left unsent by
-    /// an earlier run goes out first.
-    pub fn start(self, app: App) -> Result<HttpSink, StartError> {
+    /// an earlier run goes out first. The queue lives in the app's folder
+    /// (see [`App::storage_dir`]).
+    pub fn start(self, app: &App) -> Result<HttpSink, StartError> {
         let endpoint = self.endpoint()?;
-        let dir = match self.storage_dir {
-            Some(dir) => dir,
-            None => default_storage_dir(&app.id).ok_or(StartError::NoStorageDir)?,
-        };
+        let dir = app.dir().ok_or(StartError::NoStorageDir)?;
         fs::create_dir_all(&dir).map_err(StartError::Storage)?;
         let install_id = install_id(&dir).map_err(StartError::Storage)?;
 
@@ -198,8 +172,8 @@ impl Builder {
 
         Ok(HttpSink {
             context: record::Context {
-                app_id: app.id,
-                app_version: app.version,
+                app_id: app.id().to_owned(),
+                app_version: app.version().to_owned(),
                 install_id,
             },
             queue,
@@ -242,7 +216,7 @@ impl Builder {
 #[derive(Debug)]
 pub enum StartError {
     /// No data folder could be worked out for this app. Pass one with
-    /// [`Builder::storage_dir`].
+    /// [`App::storage_dir`].
     NoStorageDir,
     /// The queue folder could not be created, or the sending thread could
     /// not be started.
@@ -280,7 +254,7 @@ impl Sink for HttpSink {
     fn event(&mut self, event: &Event) {
         // Only build the row here; the disk and the network belong to the
         // sending thread.
-        let id = record::uuid_v4();
+        let id = uuid_v4();
         let body = record::to_json(event, &self.context, &id, SystemTime::now());
         let _ = self.queue.send(Queued { id, body });
     }
@@ -334,43 +308,6 @@ fn run(mut outbox: Outbox, incoming: Receiver<Queued>, retry_base: Duration, ret
     }
 }
 
-/// `<the user's app data folder>/<app id>/pollbear`.
-fn default_storage_dir(app_id: &str) -> Option<PathBuf> {
-    let var = |name: &str| {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let base = if cfg!(target_os = "macos") {
-        var("HOME")?.join("Library").join("Application Support")
-    } else if cfg!(windows) {
-        var("LOCALAPPDATA").or_else(|| var("APPDATA"))?
-    } else {
-        var("XDG_DATA_HOME").or_else(|| Some(var("HOME")?.join(".local").join("share")))?
-    };
-    Some(base.join(safe_name(app_id)).join("pollbear"))
-}
-
-/// `name` with anything that is awkward in a folder name replaced.
-fn safe_name(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches('.');
-    if trimmed.is_empty() {
-        "app".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 /// The random id of this install: read it, or make and save it on first run.
 fn install_id(dir: &Path) -> io::Result<String> {
     let path = dir.join("install-id");
@@ -382,7 +319,7 @@ fn install_id(dir: &Path) -> io::Result<String> {
             return Ok(existing.to_owned());
         }
     }
-    let id = record::uuid_v4();
+    let id = uuid_v4();
     fs::write(&path, &id)?;
     Ok(id)
 }
@@ -392,9 +329,9 @@ mod tests {
     //! These go through the real system sender (`NSURLSession`, WinHTTP)
     //! against a small HTTP server on the loopback address.
 
-    use super::outbox::testing::Scratch;
     use super::*;
     use crate::survey::{Answer, AnswerValue};
+    use crate::testing::Scratch;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -522,8 +459,9 @@ mod tests {
         })
     }
 
-    fn app() -> App {
-        App::new("com.example.editor", "1.2.0")
+    /// An app whose files go in the scratch folder.
+    fn app(scratch: &Scratch) -> App {
+        App::new("com.example.editor", "1.2.0").storage_dir(&scratch.0)
     }
 
     fn answer(survey: &str, index: usize, label: &str) -> Event {
@@ -539,8 +477,7 @@ mod tests {
     }
 
     /// A builder with short timings, so tests do not wait on real backoff.
-    fn quick(builder: Builder, scratch: &Scratch) -> Builder {
-        let mut builder = builder.storage_dir(&scratch.0);
+    fn quick(mut builder: Builder) -> Builder {
         builder.timeout = Duration::from_secs(5);
         builder.retry_base = Duration::from_millis(100);
         builder.retry_cap = Duration::from_millis(400);
@@ -572,12 +509,10 @@ mod tests {
     fn a_webhook_receives_the_answer_as_json() {
         let server = Server::start(200);
         let scratch = Scratch::new("webhook");
-        let mut sink = quick(
-            webhook(server.url("/hooks/pollbear?source=app")).header("X-Secret", "s3cret"),
-            &scratch,
-        )
-        .start(app())
-        .unwrap();
+        let mut sink =
+            quick(webhook(server.url("/hooks/pollbear?source=app")).header("X-Secret", "s3cret"))
+                .start(&app(&scratch))
+                .unwrap();
 
         sink.event(&answer("export-quality", 2, "Good"));
 
@@ -603,8 +538,8 @@ mod tests {
     fn supabase_requests_carry_the_key_and_ask_for_no_reply() {
         let server = Server::start(201);
         let scratch = Scratch::new("supabase");
-        let mut sink = quick(supabase(server.url("/"), "sb_publishable_test"), &scratch)
-            .start(app())
+        let mut sink = quick(supabase(server.url("/"), "sb_publishable_test"))
+            .start(&app(&scratch))
             .unwrap();
 
         sink.event(&Event::Dismissed {
@@ -637,13 +572,10 @@ mod tests {
         let scratch = Scratch::new("offline");
         let errors = Arc::new(Mutex::new(Vec::new()));
         let log = errors.clone();
-        let mut sink = quick(
-            webhook(format!("http://127.0.0.1:{port}/answers")),
-            &scratch,
-        )
-        .on_error(move |e| log.lock().unwrap().push(e.clone()))
-        .start(app())
-        .unwrap();
+        let mut sink = quick(webhook(format!("http://127.0.0.1:{port}/answers")))
+            .on_error(move |e| log.lock().unwrap().push(e.clone()))
+            .start(&app(&scratch))
+            .unwrap();
 
         sink.event(&answer("export-quality", 0, "Bad"));
 
@@ -688,9 +620,9 @@ mod tests {
         // First run: offline. The answer is queued, then the app "quits".
         let failed = Arc::new(AtomicBool::new(false));
         let flag = failed.clone();
-        let mut first = quick(webhook(url.clone()), &scratch)
+        let mut first = quick(webhook(url.clone()))
             .on_error(move |_| flag.store(true, Ordering::SeqCst))
-            .start(app())
+            .start(&app(&scratch))
             .unwrap();
         first.event(&answer("export-quality", 1, "Fine"));
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -704,7 +636,7 @@ mod tests {
             TcpListener::bind(("127.0.0.1", port)).expect("reuse the reserved port"),
             201,
         );
-        let _second = quick(webhook(url), &scratch).start(app()).unwrap();
+        let _second = quick(webhook(url)).start(&app(&scratch)).unwrap();
         let received = server.wait_for(1);
         assert_eq!(
             received.len(),
@@ -719,8 +651,8 @@ mod tests {
         let server = Server::start(201);
         let scratch = Scratch::new("install");
         for run in 1..=2 {
-            let mut sink = quick(webhook(server.url("/")), &scratch)
-                .start(app())
+            let mut sink = quick(webhook(server.url("/")))
+                .start(&app(&scratch))
                 .unwrap();
             sink.event(&answer("s", 0, "A"));
             assert_eq!(server.wait_for(run).len(), run);
@@ -741,17 +673,9 @@ mod tests {
     #[test]
     fn a_table_name_that_could_change_the_url_is_refused() {
         let scratch = Scratch::new("table");
-        let result = quick(supabase("https://x.supabase.co", "k"), &scratch)
+        let result = quick(supabase("https://x.supabase.co", "k"))
             .table("responses?select=*")
-            .start(app());
+            .start(&app(&scratch));
         assert!(matches!(result, Err(StartError::InvalidTable(_))));
-    }
-
-    #[test]
-    fn folder_names_are_made_safe() {
-        assert_eq!(safe_name("com.example.editor"), "com.example.editor");
-        assert_eq!(safe_name("My App/2"), "My_App_2");
-        assert_eq!(safe_name(".."), "app");
-        assert_eq!(safe_name(""), "app");
     }
 }

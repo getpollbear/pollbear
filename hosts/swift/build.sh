@@ -3,6 +3,8 @@
 #
 #   ./build.sh            build and run
 #   ./build.sh selftest   build, run the scripted checks, and exit
+#   ./build.sh rules      build, then check the rule functions of the C
+#                         interface over two runs
 #   ./build.sh build      build only
 set -eu
 
@@ -23,5 +25,17 @@ swiftc -O -parse-as-library -Xcc -DPOLLBEAR_SELFTEST \
 case "${1:-run}" in
     build) ;;
     selftest) POLLBEAR_SELFTEST=1 exec "$here/build/host-swift" ;;
+    rules)
+        # The second run checks what the first one left on disk. Both keep
+        # their notes in a folder of their own, which is removed afterwards.
+        notes="$HOME/Library/Application Support/io.pollbear.host.swift.rules"
+        status=0
+        POLLBEAR_RULES_CHECK=1 "$here/build/host-swift" || status=$?
+        if [ "$status" -eq 0 ]; then
+            POLLBEAR_RULES_CHECK=2 "$here/build/host-swift" || status=$?
+        fi
+        rm -rf "$notes"
+        exit "$status"
+        ;;
     *) exec "$here/build/host-swift" ;;
 esac
