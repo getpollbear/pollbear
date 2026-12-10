@@ -1,0 +1,11 @@
+[package]
+name = "host-iced"
+description = "PollBear spike host: iced"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+iced = "0.14.0"
+pollbear = { path = "../../crates/pollbear" }

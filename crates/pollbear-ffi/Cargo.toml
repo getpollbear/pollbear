@@ -1,0 +1,15 @@
+[package]
+name = "pollbear-ffi"
+description = "C interface to PollBear, for Swift, C++ and other non-Rust hosts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "pollbear_ffi"
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+pollbear = { path = "../pollbear" }
+raw-window-handle = "0.6.2"

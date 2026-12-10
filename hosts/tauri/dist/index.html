@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PollBear spike: Tauri</title>
+    <style>
+      :root { color-scheme: light dark; }
+      body { font: 14px/1.5 system-ui, sans-serif; margin: 20px; }
+      h1 { font-size: 20px; font-weight: 600; margin: 0 0 8px; }
+      input { font: inherit; padding: 6px 8px; width: 320px; }
+    </style>
+  </head>
+  <body>
+    <h1>Tauri host</h1>
+    <p>Type below, then click the card. Typing should carry on.</p>
+    <input id="draft" placeholder="Type here" autofocus />
+    <script>
+      const field = document.getElementById("draft");
+      field.addEventListener("input", () => {
+        window.__TAURI__.core.invoke("report", { text: field.value });
+      });
+    </script>
+  </body>
+</html>

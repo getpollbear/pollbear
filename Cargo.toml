@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/pollbear",
+    "crates/pollbear-ffi",
+    "hosts/winit",
+    "hosts/egui",
+    "hosts/iced",
+    "hosts/tauri",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false

@@ -1,0 +1,12 @@
+[package]
+name = "host-winit"
+description = "PollBear spike host: a bare winit window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+default-run = "host-winit"
+
+[dependencies]
+pollbear = { path = "../../crates/pollbear" }
+winit = "0.30.13"

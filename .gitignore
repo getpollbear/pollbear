@@ -1,0 +1,4 @@
+/target
+/hosts/swift/build
+/hosts/tauri/gen
+.DS_Store

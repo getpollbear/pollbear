@@ -1,0 +1,11 @@
+[package]
+name = "host-egui"
+description = "PollBear spike host: egui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+eframe = "0.38.0"
+pollbear = { path = "../../crates/pollbear" }
