@@ -1,0 +1,88 @@
+//! macOS sender: `NSURLSession`, the system's own URL loader. It honours the
+//! proxy settings and certificates configured on the machine.
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use block2::RcBlock;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2_foundation::{
+    NSData, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSString, NSURL, NSURLResponse,
+    NSURLSession, NSURLSessionConfiguration,
+};
+
+use super::transport::{Request, Transport};
+
+pub(crate) struct SystemTransport;
+
+impl Transport for SystemTransport {
+    fn post(&self, request: &Request<'_>) -> Result<u16, String> {
+        // This runs on a plain background thread, which has no autorelease
+        // pool of its own.
+        autoreleasepool(|_| post(request))
+    }
+}
+
+fn post(request: &Request<'_>) -> Result<u16, String> {
+    let url = NSURL::URLWithString(&NSString::from_str(request.url))
+        .ok_or_else(|| format!("not a valid URL: {}", request.url))?;
+    let message = NSMutableURLRequest::requestWithURL(&url);
+    message.setHTTPMethod(&NSString::from_str("POST"));
+    for (name, value) in request.headers {
+        message.setValue_forHTTPHeaderField(
+            Some(&NSString::from_str(value)),
+            &NSString::from_str(name),
+        );
+    }
+    message.setHTTPBody(Some(&NSData::with_bytes(request.body)));
+    message.setTimeoutInterval(request.timeout.as_secs_f64());
+
+    // Ephemeral: no cookies, cache or credentials are written to disk.
+    let configuration = NSURLSessionConfiguration::ephemeralSessionConfiguration();
+    let session = NSURLSession::sessionWithConfiguration(&configuration);
+
+    let (tx, rx) = mpsc::channel::<Result<u16, String>>();
+    let done = RcBlock::new(
+        move |_data: *mut NSData, response: *mut NSURLResponse, error: *mut NSError| {
+            // SAFETY: the system passes valid objects or null, and they stay
+            // alive for the duration of this call.
+            let result = unsafe { outcome(response, error) };
+            let _ = tx.send(result);
+        },
+    );
+    // SAFETY: the completion handler only touches thread-safe state (the
+    // channel) and the system calls it at most once, on its own queue.
+    let task = unsafe { session.dataTaskWithRequest_completionHandler(&message, &done) };
+    task.resume();
+
+    // The loader enforces the request's own timeout; the margin is only a
+    // backstop so this thread can never wait forever.
+    let result = rx
+        .recv_timeout(request.timeout + Duration::from_secs(10))
+        .unwrap_or_else(|_| Err("the request did not finish in time".to_owned()));
+    session.finishTasksAndInvalidate();
+    result
+}
+
+/// Turn the completion handler's arguments into a status or an error.
+///
+/// # Safety
+/// Each pointer must be null or point at a live object.
+unsafe fn outcome(response: *mut NSURLResponse, error: *mut NSError) -> Result<u16, String> {
+    // SAFETY: per this function's contract.
+    if let Some(response) = unsafe { Retained::retain(response) }
+        && let Ok(http) = response.downcast::<NSHTTPURLResponse>()
+    {
+        return u16::try_from(http.statusCode())
+            .map_err(|_| "the server sent an impossible status".to_owned());
+    }
+    // SAFETY: per this function's contract.
+    match unsafe { error.as_ref() } {
+        Some(error) => Err(format!(
+            "{} (code {})",
+            error.localizedDescription(),
+            error.code()
+        )),
+        None => Err("no response".to_owned()),
+    }
+}

@@ -76,6 +76,42 @@ bear.show(Survey::choice(
 handle is valid. The handle it returns can be cloned, stored anywhere and
 used from any thread.
 
+## Sending answers somewhere
+
+Turn on the `http` feature and add a sink. It can be a table in your own
+Supabase project, or any URL that accepts a JSON `POST`.
+
+```rust
+use pollbear::http::{self, App};
+
+let app = App::new("com.example.editor", env!("CARGO_PKG_VERSION"));
+bear.add_sink(
+    http::supabase("https://abcdefgh.supabase.co", "sb_publishable_...").start(app)?,
+);
+// or: http::webhook("https://example.com/hooks/pollbear").start(app)?
+```
+
+For Supabase, run [`supabase/setup.sql`](supabase/setup.sql) in the project's
+SQL editor first. It creates the `pollbear_responses` table and makes it
+insert-only for the publishable key.
+
+- **Offline is fine.** Each answer is written to a small queue on disk and
+  sent from a background thread. One given offline, or just before the app
+  quits, goes out the next time there is a connection.
+- **The key is safe to ship.** Anyone can read a key out of a desktop app, so
+  the table accepts new rows from it and nothing else: no reading, changing
+  or deleting.
+- **No extra libraries.** Requests go through the operating system's own
+  networking (`NSURLSession`, WinHTTP), so the machine's proxy settings and
+  certificates apply.
+- **What is sent:** the survey and question ids, the choice, the time, your
+  app's id and version, the platform, and a random install id made on first
+  run. Dismissals are sent too, so you can see how often a card is waved away.
+
+One limit to know about: because the key is public, anyone who extracts it
+can add junk rows. The table's constraints reject malformed ones, but
+PollBear does not rate-limit.
+
 ## How it works
 
 - **macOS:** a borderless, non-activating `NSPanel` is added to the host
@@ -94,6 +130,7 @@ pointer.
 
 | Path | What |
 |---|---|
-| `crates/pollbear` | The library: the card's behaviour and look (shared), the two native panels, the self-test |
+| `crates/pollbear` | The library: the card's behaviour and look (shared), the two native panels, sending answers (`http` feature), the self-test |
 | `crates/pollbear-ffi` | C interface (`include/pollbear.h`) for Swift, C++ and others |
 | `hosts/` | One small app per toolkit, each showing the same card |
+| `supabase/setup.sql` | The table answers go to, for your own Supabase project |

@@ -19,6 +19,17 @@ final class Bear {
             print("pollbear: attach failed")
             return
         }
+        // Send answers somewhere if the environment says where. A real app
+        // would pass its own project URL and key.
+        let environment = ProcessInfo.processInfo.environment
+        if let url = environment["POLLBEAR_WEBHOOK"] {
+            _ = pollbear_send_to_webhook(panel, url, "io.pollbear.host.swift", "0.0.0")
+        } else if let url = environment["POLLBEAR_SUPABASE_URL"],
+            let key = environment["POLLBEAR_SUPABASE_KEY"]
+        {
+            _ = pollbear_send_to_supabase(panel, url, key, "io.pollbear.host.swift", "0.0.0")
+        }
+
         if pollbear_selftest_requested() {
             pollbear_run_selftest(panel, "swiftui")
             return

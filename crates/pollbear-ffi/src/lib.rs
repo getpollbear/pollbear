@@ -179,6 +179,109 @@ pub unsafe extern "C" fn pollbear_show(
     });
 }
 
+/// Start sending with `builder`, reporting problems on standard error.
+#[cfg(feature = "http")]
+fn send_with(
+    panel: &PollBearPanel,
+    builder: pollbear::http::Builder,
+    app: pollbear::http::App,
+) -> bool {
+    match builder
+        .on_error(|error| eprintln!("pollbear: {error}"))
+        .start(app)
+    {
+        Ok(sink) => {
+            panel.bear.add_sink(sink);
+            true
+        }
+        Err(e) => {
+            eprintln!("pollbear: {e}");
+            false
+        }
+    }
+}
+
+/// Send every answer and dismissal to a table in a Supabase project. The
+/// table must exist first: see `supabase/setup.sql`. Answers are queued on
+/// disk and sent in the background, so one given offline goes out later.
+/// Returns false if the queue could not be set up.
+///
+/// # Safety
+/// `panel` must be null or come from an attach function and not be freed.
+/// The strings must be null or NUL-terminated UTF-8.
+#[cfg(feature = "http")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pollbear_send_to_supabase(
+    panel: *mut PollBearPanel,
+    project_url: *const c_char,
+    publishable_key: *const c_char,
+    app_id: *const c_char,
+    app_version: *const c_char,
+) -> bool {
+    guard(false, || {
+        // SAFETY: per this function's contract.
+        let Some(panel) = (unsafe { panel.as_ref() }) else {
+            return false;
+        };
+        // SAFETY: per this function's contract.
+        let strings = unsafe {
+            (
+                string_from(project_url),
+                string_from(publishable_key),
+                string_from(app_id),
+                string_from(app_version),
+            )
+        };
+        let (Some(url), Some(key), Some(id), Some(version)) = strings else {
+            return false;
+        };
+        send_with(
+            panel,
+            pollbear::http::supabase(url, key),
+            pollbear::http::App::new(id, version),
+        )
+    })
+}
+
+/// Send every answer and dismissal as a JSON `POST` to `url`. Queued and
+/// retried like `pollbear_send_to_supabase`. Returns false if the queue
+/// could not be set up.
+///
+/// # Safety
+/// `panel` must be null or come from an attach function and not be freed.
+/// The strings must be null or NUL-terminated UTF-8.
+#[cfg(feature = "http")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pollbear_send_to_webhook(
+    panel: *mut PollBearPanel,
+    url: *const c_char,
+    app_id: *const c_char,
+    app_version: *const c_char,
+) -> bool {
+    guard(false, || {
+        // SAFETY: per this function's contract.
+        let Some(panel) = (unsafe { panel.as_ref() }) else {
+            return false;
+        };
+        // SAFETY: per this function's contract.
+        let strings = unsafe {
+            (
+                string_from(url),
+                string_from(app_id),
+                string_from(app_version),
+            )
+        };
+        let (Some(url), Some(id), Some(version)) = strings else {
+            return false;
+        };
+        send_with(
+            panel,
+            pollbear::http::webhook(url),
+            pollbear::http::App::new(id, version),
+        )
+    })
+}
+
 /// Take the card away.
 ///
 /// # Safety

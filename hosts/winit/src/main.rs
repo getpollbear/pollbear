@@ -3,7 +3,7 @@
 //! Run it normally to see and click the card, or with `POLLBEAR_SELFTEST=1`
 //! to run the scripted checks and exit.
 
-use pollbear::{PollBear, Survey};
+use pollbear::{PollBear, Survey, http};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -30,6 +30,7 @@ impl ApplicationHandler for App {
             .expect("create the host window");
 
         let bear = PollBear::attach(&window).expect("attach PollBear");
+        send_answers(&bear);
         if PollBear::selftest_requested() {
             bear.run_selftest("winit");
         } else {
@@ -50,6 +51,30 @@ impl ApplicationHandler for App {
             self.bear = None;
             event_loop.exit();
         }
+    }
+}
+
+/// Send answers somewhere if the environment says where: `POLLBEAR_WEBHOOK`,
+/// or `POLLBEAR_SUPABASE_URL` with `POLLBEAR_SUPABASE_KEY`. A real app would
+/// pass its own settings instead of reading the environment.
+fn send_answers(bear: &PollBear) {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let builder = if let Some(url) = var("POLLBEAR_WEBHOOK") {
+        http::webhook(url)
+    } else if let (Some(url), Some(key)) =
+        (var("POLLBEAR_SUPABASE_URL"), var("POLLBEAR_SUPABASE_KEY"))
+    {
+        http::supabase(url, key)
+    } else {
+        return;
+    };
+    let app = http::App::new("io.pollbear.host.winit", env!("CARGO_PKG_VERSION"));
+    match builder
+        .on_error(|error| eprintln!("pollbear: {error}"))
+        .start(app)
+    {
+        Ok(sink) => bear.add_sink(sink),
+        Err(e) => eprintln!("pollbear: {e}"),
     }
 }
 

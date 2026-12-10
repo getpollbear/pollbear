@@ -11,6 +11,9 @@ name = "pollbear_ffi"
 crate-type = ["staticlib", "cdylib"]
 
 [features]
+default = ["http"]
+# Sending answers to a webhook or a Supabase table.
+http = ["pollbear/http"]
 # Exports the self-test entry points. See the `selftest` feature of pollbear.
 selftest = ["pollbear/selftest"]
 

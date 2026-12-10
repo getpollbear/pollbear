@@ -47,6 +47,23 @@ void pollbear_show(PollBearPanel *panel,
                    const char *const *options,
                    size_t option_count);
 
+/* Send every answer and dismissal to a table in a Supabase project. Create
+ * the table first with supabase/setup.sql. app_id names your app and decides
+ * where the queue lives on disk. Answers are queued on disk and sent in the
+ * background, so one given offline goes out later. Returns false if the
+ * queue could not be set up. */
+bool pollbear_send_to_supabase(PollBearPanel *panel,
+                               const char *project_url,
+                               const char *publishable_key,
+                               const char *app_id,
+                               const char *app_version);
+
+/* The same, as a JSON POST to any URL. */
+bool pollbear_send_to_webhook(PollBearPanel *panel,
+                              const char *url,
+                              const char *app_id,
+                              const char *app_version);
+
 /* Take the card away. */
 void pollbear_hide(PollBearPanel *panel);
 

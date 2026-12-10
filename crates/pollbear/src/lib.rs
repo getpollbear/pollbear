@@ -28,6 +28,10 @@
 
 mod controller;
 mod guard;
+#[cfg(feature = "http")]
+pub mod http;
+#[cfg(any(feature = "http", feature = "selftest"))]
+mod json;
 mod layout;
 mod paint;
 #[cfg(feature = "selftest")]

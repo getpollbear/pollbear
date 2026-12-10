@@ -36,9 +36,12 @@ jobs:
       - name: Toolchain
         run: rustup update stable && rustup default stable
 
-      # Twice: as an app would build it, and with the self-test compiled in.
+      # Twice: as an app would build it, and with everything compiled in. The
+      # second run sends real requests through the system's networking to a
+      # server on the loopback address, which is the only place the Windows
+      # sender gets exercised.
       - name: Unit tests
-        run: cargo test -p pollbear && cargo test -p pollbear --features selftest
+        run: cargo test -p pollbear && cargo test -p pollbear --features http,selftest
 
       # One build for every host. The self-test steps run the binaries it
       # produces directly: `cargo run -p <one host>` would resolve features

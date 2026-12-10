@@ -10,6 +10,16 @@ publish.workspace = true
 # The scripted checks the example hosts run. It can move and resize the host
 # window and exits the process when done, so it is off unless asked for.
 selftest = []
+# Sending answers to a webhook or a Supabase table, through the operating
+# system's own networking. Adds no third-party crates.
+http = [
+    "objc2-foundation/NSError",
+    "objc2-foundation/NSURL",
+    "objc2-foundation/NSURLRequest",
+    "objc2-foundation/NSURLResponse",
+    "objc2-foundation/NSURLSession",
+    "windows-sys/Win32_Networking_WinHttp",
+]
 
 [dependencies]
 raw-window-handle = "0.6.2"
