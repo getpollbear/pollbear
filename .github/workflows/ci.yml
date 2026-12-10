@@ -16,6 +16,11 @@ on:
 # runner minutes cost several times more, so the macOS job runs only when the
 # workflow is started by hand (Actions tab, "Run workflow").
 
+# A newer push to the same branch replaces a run that is still going.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   spike:
     name: ${{ matrix.os }}
@@ -77,6 +82,37 @@ jobs:
           POLLBEAR_SELFTEST_FULL: "1"
         shell: bash
         run: ./target/debug/host-tauri
+
+      # Nobody is watching the runner's screen, so save what it shows: each
+      # host is started normally and the whole screen is captured.
+      - name: Pictures of the card
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          New-Item -ItemType Directory -Force pictures | Out-Null
+          foreach ($name in 'winit', 'egui', 'iced', 'tauri') {
+            $process = Start-Process -FilePath "target\debug\host-$name.exe" -PassThru
+            Start-Sleep -Seconds 6
+            $screen = [System.Windows.Forms.SystemInformation]::VirtualScreen
+            $bitmap = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+            $graphics.CopyFromScreen($screen.Left, $screen.Top, 0, 0, $bitmap.Size)
+            $bitmap.Save("pictures\card-$name.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            $graphics.Dispose()
+            $bitmap.Dispose()
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+          }
+
+      - name: Upload the pictures
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: card-windows
+          path: pictures
+          retention-days: 14
 
       - name: Self-test, SwiftUI
         if: ${{ !cancelled() && runner.os == 'macOS' }}

@@ -12,10 +12,10 @@ window without using that app's UI toolkit and without taking focus?
 
 | Host | macOS | Windows |
 |---|---|---|
-| winit | 21 of 21 checks pass | compiles, not run yet |
-| egui (eframe) | 21 of 21 | compiles, not run yet |
-| iced | 21 of 21 | compiles, not run yet |
-| Tauri | 21 of 21 | not built yet (needs a Windows machine) |
+| winit | 21 of 21 checks pass | 21 of 21 |
+| egui (eframe) | 21 of 21 | 21 of 21 |
+| iced | 21 of 21 | 21 of 21 |
+| Tauri | 21 of 21 | 21 of 21 |
 | SwiftUI, through the C interface | 21 of 21 | not applicable |
 
 The checks are scripted (see below). They show a card, resize and move the
@@ -23,9 +23,12 @@ host, click an answer, then take the host through full size and minimise, and
 confirm after each step that the card is still pinned to the bottom-right
 corner and that keyboard focus never left the host.
 
-The Windows panel in `crates/pollbear/src/windows.rs` type-checks against the
-Windows API but has never been run. The CI workflow runs the same scripted
-checks on a Windows runner; until that has passed, treat Windows as unproven.
+The macOS results are from a developer machine. The Windows results are from
+a hosted CI runner (one small screen at 100% scale), where the script clicks
+the card with real input. Nobody has used it at a Windows desktop yet, so
+high-DPI screens, several monitors, and how it looks and feels there are
+still unjudged. CI saves a picture of the card in each host as the
+`card-windows` artifact.
 
 ## Try it
 
