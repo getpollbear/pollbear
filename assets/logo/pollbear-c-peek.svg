@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0E2A5C"/>
+      <stop offset="0.55" stop-color="#1C7FD6"/>
+      <stop offset="1" stop-color="#7FE3D4"/>
+    </linearGradient>
+    <linearGradient id="fur" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#E4F0FF"/>
+    </linearGradient>
+    <clipPath id="icon"><rect width="1024" height="1024" rx="230"/></clipPath>
+  </defs>
+  <g clip-path="url(#icon)">
+    <rect width="1024" height="1024" fill="url(#bg)"/>
+    <!-- ears -->
+    <circle cx="262" cy="560" r="124" fill="url(#fur)"/>
+    <circle cx="762" cy="560" r="124" fill="url(#fur)"/>
+    <circle cx="262" cy="560" r="60" fill="#A9D8FF"/>
+    <circle cx="762" cy="560" r="60" fill="#A9D8FF"/>
+    <!-- head, rising from the bottom edge -->
+    <ellipse cx="512" cy="900" rx="380" ry="400" fill="url(#fur)"/>
+    <!-- eyes -->
+    <circle cx="384" cy="760" r="34" fill="#0B2545"/>
+    <circle cx="640" cy="760" r="34" fill="#0B2545"/>
+    <!-- snout and nose -->
+    <ellipse cx="512" cy="930" rx="170" ry="130" fill="#D5E9FF"/>
+    <ellipse cx="512" cy="864" rx="58" ry="40" fill="#0B2545"/>
+  </g>
+</svg>

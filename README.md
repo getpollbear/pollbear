@@ -1,6 +1,10 @@
-# PollBear
+<p align="center">
+  <img src="assets/logo/pollbear-c-peek.svg" width="128" height="128" alt="PollBear logo: a polar bear peeking up from the bottom edge of the icon">
+</p>
 
-A tiny native survey card for desktop apps. One question, one click, gone.
+<h1 align="center">PollBear</h1>
+
+<p align="center">A tiny native survey card for desktop apps. One question, one click, gone.</p>
 
 ![The card pinned to the corner of a SwiftUI window](docs/spike-swiftui.png)
 
