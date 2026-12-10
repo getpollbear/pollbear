@@ -163,6 +163,19 @@ impl Panel {
         }
     }
 
+    /// Whether the card's rounded edge and shadow are up around it, with
+    /// what was found. Here the card's view draws the rounded edge itself
+    /// and AppKit shadows the panel, so the question is whether it is
+    /// asked to.
+    pub(crate) fn debug_edge_and_shadow(&self) -> (bool, String) {
+        let panel = &self.0.panel;
+        let (shadowed, see_through) = (panel.hasShadow(), !panel.isOpaque());
+        (
+            shadowed && see_through,
+            format!("has_shadow={shadowed} see_through_corners={see_through}"),
+        )
+    }
+
     /// Render the card's own pixels to a PNG. Needs no screen-recording
     /// permission because the view draws into an offscreen bitmap.
     pub(crate) fn debug_render_png(&self, path: &Path) -> io::Result<()> {

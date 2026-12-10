@@ -15,9 +15,15 @@
 //! gets a window procedure of ours in front of its own, to hear Return and
 //! Escape and to draw the grey words an empty box shows.
 //!
-//! Drawing is plain GDI for now: it is the smallest thing that puts the card
-//! on screen. The card draws its own hairline edge, because Windows only
-//! rounds and shadows a window when it has a GPU to do it with.
+//! Drawing is plain GDI: it is the smallest thing that puts the card on
+//! screen. GDI cannot draw a smooth curve or a shadow, and Windows rounds and
+//! shadows a window by itself only on some versions and only with a GPU. So
+//! the card's window is cut to a plain rounded shape, and a second window
+//! around it, the frame, shows a picture of the smooth corners, the hairline
+//! edge and the shadow (see `frame.rs`). The frame is see-through where the
+//! card is and lets every click through, so it does not matter which of the
+//! two is in front. If the frame cannot be made, the card is a rectangle with
+//! a hairline edge, as it was before there was a frame.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -29,16 +35,18 @@ use std::rc::{Rc, Weak};
 use std::sync::Once;
 
 use raw_window_handle::RawWindowHandle;
-use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CLEARTYPE_QUALITY, ClientToScreen, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DT_CALCRECT,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER,
-    DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect,
-    FrameRect, GetDC, GetStockObject, GetTextMetricsW, HBRUSH, HDC, HFONT, InvalidateRect, LineTo,
-    MoveToEx, NULL_PEN, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SRCCOPY, SelectObject,
-    SetBkColor, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
+    BitBlt, CLEARTYPE_QUALITY, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
+    CreateDIBSection, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
+    DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW,
+    EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect, FrameRect, GetDC, GetStockObject, GetTextMetricsW,
+    HBRUSH, HDC, HFONT, InvalidateRect, LineTo, MoveToEx, NULL_PEN, PAINTSTRUCT, PS_SOLID,
+    ReleaseDC, RoundRect, SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetTextColor, SetWindowRgn,
+    TEXTMETRICW, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -50,22 +58,24 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CS_DROPSHADOW, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE,
-    ES_AUTOHSCROLL, EVENT_OBJECT_LOCATIONCHANGE, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, GetAncestor,
-    GetClientRect, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, HideCaret, IDC_ARROW, IsChild, IsWindow, KillTimer, LoadCursorW,
-    MA_ACTIVATE, MA_NOACTIVATE, OBJID_WINDOW, PostMessageW, RegisterClassW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowCaret, ShowWindow,
-    WINEVENT_OUTOFCONTEXT, WM_APP, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASSW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
-    WS_VISIBLE,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE, ES_AUTOHSCROLL,
+    EVENT_OBJECT_LOCATIONCHANGE, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, GetAncestor, GetClientRect,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    HTTRANSPARENT, HideCaret, IDC_ARROW, IsChild, IsWindow, KillTimer, LoadCursorW, MA_ACTIVATE,
+    MA_NOACTIVATE, OBJID_WINDOW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowCaret,
+    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CHAR, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
+    WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WNDPROC, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_POPUP, WS_VISIBLE,
 };
 
 use crate::Error;
 use crate::controller::{Controller, MAX_TEXT, Surface};
+use crate::frame;
 use crate::guard::guard;
 use crate::layout::{self, Rect};
 use crate::paint::{Align, FontRole, Painter};
@@ -75,10 +85,17 @@ use crate::theme::{Rgba, Theme};
 #[path = "windows_selftest.rs"]
 mod selftest_hooks;
 
-// From dwmapi.h. Asks Windows 11 to round the window's corners. It does so
-// only when it is compositing with a GPU; otherwise the card stays square.
+// From dwmapi.h: whether Windows 11 rounds the window's corners by itself.
+// With the frame around the card it must not, because the frame draws them.
+// Without the frame it is asked to, which it does only when it has a GPU.
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWCP_DONOTROUND: u32 = 1;
 const DWMWCP_ROUND: u32 = 2;
+
+/// How dark the card's shadow is where it meets the card, on a light theme
+/// and on a dark one, where less of it shows.
+const SHADOW_LIGHT: f64 = 0.20;
+const SHADOW_DARK: f64 = 0.45;
 
 // From winuser.h. The bindings file this under the common-controls feature,
 // which is not worth enabling for one constant.
@@ -137,6 +154,12 @@ struct Inner {
     placeholder_drawn: Cell<bool>,
     /// The host's window that had the keyboard before the text box took it.
     focus_before: Cell<HWND>,
+    /// The window around the card that shows its rounded edge and shadow.
+    /// Null if it could not be made, or once Windows has destroyed it.
+    frame: Cell<HWND>,
+    /// What the frame's picture was last drawn for: the card's size in
+    /// pixels, the screen's scale, and dark or light.
+    frame_for: Cell<Option<(i32, i32, u64, bool)>>,
 }
 
 pub(crate) struct Panel(Rc<Inner>);
@@ -187,14 +210,16 @@ impl Panel {
                 )));
             }
 
-            // Best effort; the result does not matter, because the card draws
-            // its own edge either way.
-            let preference = DWMWCP_ROUND;
-            DwmSetWindowAttribute(
+            // The frame is made here and stays hidden until there is a
+            // card to go around. The card works without it.
+            let frame = make_frame(owner);
+            set_corner_preference(
                 hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&raw const preference).cast::<c_void>(),
-                size_of::<u32>() as u32,
+                if frame.is_null() {
+                    DWMWCP_ROUND
+                } else {
+                    DWMWCP_DONOTROUND
+                },
             );
 
             let inner = Rc::new(Inner {
@@ -217,11 +242,17 @@ impl Panel {
                 placeholder: RefCell::new(Vec::new()),
                 placeholder_drawn: Cell::new(false),
                 focus_before: Cell::new(null_mut()),
+                frame: Cell::new(frame),
+                frame_for: Cell::new(None),
             });
 
-            // The window procedure finds its panel through this pointer. It
-            // is cleared before the panel is freed (see Drop and WM_NCDESTROY).
+            // The window procedures find their panel through this pointer.
+            // It is cleared before the panel is freed (see Drop and
+            // WM_NCDESTROY).
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::as_ptr(&inner) as isize);
+            if !frame.is_null() {
+                SetWindowLongPtrW(frame, GWLP_USERDATA, Rc::as_ptr(&inner) as isize);
+            }
             PANELS.with(|panels| panels.borrow_mut().push(Rc::downgrade(&inner)));
 
             let hook = SetWinEventHook(
@@ -294,20 +325,39 @@ impl Surface for Panel {
         inner.size.set((width, height));
         inner.shown.set(true);
         inner.pin();
-        // SAFETY: Win32 calls on our own window.
+        // SAFETY: Win32 calls on our own windows.
         unsafe {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             InvalidateRect(hwnd, null(), 0);
+            let frame = inner.frame.get();
+            if !frame.is_null() {
+                // Shown without being activated, straight under the card.
+                SetWindowPos(
+                    frame,
+                    hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                );
+            }
         }
     }
 
     fn dismiss(&self) {
         let inner = &self.0;
         inner.shown.set(false);
-        let hwnd = inner.hwnd.get();
-        if !hwnd.is_null() {
-            // SAFETY: Win32 call on our own window.
-            unsafe { ShowWindow(hwnd, SW_HIDE) };
+        // SAFETY: Win32 calls on our own windows.
+        unsafe {
+            let frame = inner.frame.get();
+            if !frame.is_null() {
+                ShowWindow(frame, SW_HIDE);
+            }
+            let hwnd = inner.hwnd.get();
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_HIDE);
+            }
         }
     }
 
@@ -645,18 +695,109 @@ impl Inner {
         );
         let margin = (layout::MARGIN * scale).round() as i32;
         let corner = self.owner_corner_rect();
+        let (x, y) = (
+            corner.right - margin - width,
+            corner.bottom - margin - height,
+        );
+        self.place_frame(x, y, width, height, scale);
         // SAFETY: Win32 call on our own window.
         unsafe {
             SetWindowPos(
                 hwnd,
                 null_mut(),
-                corner.right - margin - width,
-                corner.bottom - margin - height,
+                x,
+                y,
                 width,
                 height,
                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
             );
         }
+    }
+
+    /// Put the frame around a card that is `width` by `height` pixels at
+    /// `x`, `y` on screen. Its picture is drawn again only if the card's
+    /// size, the screen's scale or the theme has changed; then the card's
+    /// own window is also cut to the rounded shape the frame leaves for it.
+    fn place_frame(&self, x: i32, y: i32, width: i32, height: i32, scale: f64) {
+        let frame = self.frame.get();
+        if frame.is_null() {
+            return;
+        }
+        let shape = frame::Shape::of_card(width, height, layout::RADIUS, scale);
+        let margin = shape.margin();
+        let dark = self.dark.get();
+        let drawn_for = (width, height, scale.to_bits(), dark);
+        if self.frame_for.get() == Some(drawn_for) {
+            // The same picture as before: only move it.
+            // SAFETY: Win32 call on our own window.
+            unsafe {
+                SetWindowPos(
+                    frame,
+                    null_mut(),
+                    x - margin,
+                    y - margin,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+                );
+            }
+            return;
+        }
+
+        let theme = Theme::for_dark(dark);
+        let look = frame::Look {
+            background: rgb(theme.background),
+            border: rgb(theme.border.over(theme.background)),
+            shadow: if dark { SHADOW_DARK } else { SHADOW_LIGHT },
+        };
+        let picture = frame::render(&shape, &look);
+        // SAFETY: Win32 calls on our own windows.
+        unsafe {
+            if !show_picture(frame, x - margin, y - margin, &picture) {
+                // No picture, no frame: go back to a plain rectangle.
+                self.drop_frame();
+                return;
+            }
+            self.frame_for.set(Some(drawn_for));
+            // The card's own window keeps clear of the hairline, which the
+            // frame draws. Windows owns the region once it has taken it.
+            let inset = shape.inset();
+            let diameter = ((shape.radius - f64::from(inset)).max(0.0) * 2.0).round() as i32;
+            let region = CreateRoundRectRgn(
+                inset,
+                inset,
+                // One more than the last pixel, and one more again, because
+                // a rounded region stops a pixel short.
+                width - inset + 1,
+                height - inset + 1,
+                diameter,
+                diameter,
+            );
+            if SetWindowRgn(self.hwnd.get(), region, 1) == 0 && !region.is_null() {
+                DeleteObject(region);
+            }
+        }
+    }
+
+    /// Do without the frame from here on: the card becomes a plain
+    /// rectangle that draws its own hairline edge.
+    fn drop_frame(&self) {
+        let frame = self.frame.replace(null_mut());
+        self.frame_for.set(None);
+        let hwnd = self.hwnd.get();
+        // SAFETY: Win32 calls on our own windows.
+        unsafe {
+            if !frame.is_null() {
+                // Clear the back-pointer first: DestroyWindow sends messages.
+                SetWindowLongPtrW(frame, GWLP_USERDATA, 0);
+                DestroyWindow(frame);
+            }
+            if !hwnd.is_null() {
+                SetWindowRgn(hwnd, null_mut(), 1);
+                set_corner_preference(hwnd, DWMWCP_ROUND);
+            }
+        }
+        self.invalidate();
     }
 
     fn invalidate(&self) {
@@ -721,6 +862,7 @@ impl Inner {
                     dc: buffer_dc,
                     scale: self.scale(),
                     background: Rgba(1.0, 1.0, 1.0, 1.0),
+                    framed: !self.frame.get().is_null(),
                 };
                 controller.paint(self.dark.get(), &mut painter);
             }
@@ -750,6 +892,11 @@ impl Drop for Inner {
             }
             // The text box clears its own back-pointer before it goes.
             self.remove_text_box(false);
+            let frame = self.frame.replace(null_mut());
+            if !frame.is_null() {
+                SetWindowLongPtrW(frame, GWLP_USERDATA, 0);
+                DestroyWindow(frame);
+            }
             if !hwnd.is_null() {
                 DestroyWindow(hwnd);
             }
@@ -796,6 +943,8 @@ struct GdiPainter {
     dc: HDC,
     scale: f64,
     background: Rgba,
+    /// The frame draws the card's edge, so this painter leaves it out.
+    framed: bool,
 }
 
 impl GdiPainter {
@@ -842,12 +991,13 @@ impl Painter for GdiPainter {
             let fill = CreateSolidBrush(colorref(background));
             FillRect(self.dc, &full, fill);
             DeleteObject(fill);
-            // Always draw the edge. Windows adds its own rounded border and
-            // shadow only when it composites with a GPU, and without either
-            // a white card on a white page has no visible boundary.
-            let edge = CreateSolidBrush(colorref(border.over(background)));
-            FrameRect(self.dc, &full, edge);
-            DeleteObject(edge);
+            if !self.framed {
+                // Without the frame the card has to show where it ends by
+                // itself: a white card on a white page has no boundary.
+                let edge = CreateSolidBrush(colorref(border.over(background)));
+                FrameRect(self.dc, &full, edge);
+                DeleteObject(edge);
+            }
         }
     }
 
@@ -1241,7 +1391,7 @@ fn register_class() -> Vec<u16> {
         // SAFETY: Win32 class registration with a fully initialised struct.
         unsafe {
             let class = WNDCLASSW {
-                style: CS_DROPSHADOW,
+                style: 0,
                 lpfnWndProc: Some(wndproc),
                 cbClsExtra: 0,
                 cbWndExtra: 0,
@@ -1256,6 +1406,171 @@ fn register_class() -> Vec<u16> {
         }
     });
     name
+}
+
+/// The frame's window procedure. The frame is only there to be looked at.
+unsafe extern "system" fn frame_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        // A click on the frame belongs to whatever is under it.
+        WM_NCHITTEST => return HTTRANSPARENT as LRESULT,
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+        WM_NCDESTROY => {
+            // Windows destroyed the frame, with the host. Forget it.
+            guard((), || {
+                // SAFETY: called by Windows on the window's own thread.
+                if let Some(inner) = unsafe { panel_for(hwnd) } {
+                    inner.frame.set(null_mut());
+                    inner.frame_for.set(None);
+                }
+                // SAFETY: Win32 call on the window being destroyed.
+                unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+            });
+        }
+        _ => {}
+    }
+    // SAFETY: the default procedure for our own window class.
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// Register the frame's window class once and return its name. Named like
+/// the card's, after this copy's own window procedure.
+fn register_frame_class() -> Vec<u16> {
+    let name = wide(&format!(
+        "PollBearFrame-{:x}",
+        frame_proc as *const () as usize
+    ));
+    static REGISTER: Once = Once::new();
+    REGISTER.call_once(|| {
+        // SAFETY: Win32 class registration with a fully initialised struct.
+        unsafe {
+            let class = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(frame_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: GetModuleHandleW(null()),
+                hIcon: null_mut(),
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                hbrBackground: null_mut(),
+                lpszMenuName: null(),
+                lpszClassName: name.as_ptr(),
+            };
+            RegisterClassW(&class);
+        }
+    });
+    name
+}
+
+/// Make the window that goes around the card, hidden and owned by the host
+/// like the card itself. Null if Windows will not make it.
+///
+/// # Safety
+/// `owner` must be a live window of this thread.
+unsafe fn make_frame(owner: HWND) -> HWND {
+    let class = register_frame_class();
+    // SAFETY: Win32 call with a registered class; the result is checked by
+    // the caller.
+    unsafe {
+        CreateWindowExW(
+            // Layered, so that its picture can be partly see-through. It
+            // lets the pointer through, is never activated, and stays out
+            // of the taskbar.
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            class.as_ptr(),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            owner,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        )
+    }
+}
+
+/// Give a layered window its picture and put it at `x`, `y` on screen.
+/// False if Windows would not take it.
+///
+/// # Safety
+/// `window` must be a live layered window of this thread.
+unsafe fn show_picture(window: HWND, x: i32, y: i32, picture: &frame::Frame) -> bool {
+    // SAFETY: GDI calls on DCs and a bitmap that are made and released
+    // here. The bitmap has four bytes for every pixel of the picture.
+    unsafe {
+        let screen = GetDC(null_mut());
+        let memory = CreateCompatibleDC(screen);
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = picture.width;
+        // A negative height puts the first row at the top.
+        info.bmiHeader.biHeight = -picture.height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut c_void = null_mut();
+        let bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+
+        let mut shown = false;
+        let expected = picture.width as usize * picture.height as usize * 4;
+        if !bitmap.is_null() && !bits.is_null() && picture.pixels.len() == expected {
+            std::ptr::copy_nonoverlapping(picture.pixels.as_ptr(), bits.cast::<u8>(), expected);
+            let previous = SelectObject(memory, bitmap);
+            let position = POINT { x, y };
+            let size = SIZE {
+                cx: picture.width,
+                cy: picture.height,
+            };
+            let origin = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            shown = UpdateLayeredWindow(
+                window, screen, &position, &size, memory, &origin, 0, &blend, ULW_ALPHA,
+            ) != 0;
+            SelectObject(memory, previous);
+        }
+        if !bitmap.is_null() {
+            DeleteObject(bitmap);
+        }
+        DeleteDC(memory);
+        ReleaseDC(null_mut(), screen);
+        shown
+    }
+}
+
+/// Say whether Windows 11 should round this window's corners by itself.
+/// Best effort: older versions do not know the question.
+///
+/// # Safety
+/// `hwnd` must be a live window.
+unsafe fn set_corner_preference(hwnd: HWND, preference: u32) {
+    // SAFETY: Win32 call with a pointer to a value of the size given.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const preference).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
+    }
+}
+
+/// A colour as red, green and blue bytes, rounded the way `colorref` does,
+/// so that the frame and the card agree to the last bit.
+fn rgb(c: Rgba) -> [u8; 3] {
+    let channel = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    [channel(c.0), channel(c.1), channel(c.2)]
 }
 
 /// Whether Windows is set to dark mode for apps.

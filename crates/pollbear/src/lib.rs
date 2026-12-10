@@ -75,6 +75,8 @@
 mod app;
 mod clock;
 mod controller;
+#[cfg(any(windows, test))]
+mod frame;
 mod guard;
 #[cfg(feature = "http")]
 pub mod http;

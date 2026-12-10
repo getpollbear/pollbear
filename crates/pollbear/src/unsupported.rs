@@ -51,6 +51,10 @@ impl Panel {
 
     pub(crate) fn debug_type(&self, _text: &str) {}
 
+    pub(crate) fn debug_edge_and_shadow(&self) -> (bool, String) {
+        (false, "unsupported platform".to_owned())
+    }
+
     pub(crate) fn debug_render_png(&self, _path: &Path) -> io::Result<()> {
         Err(io::Error::other("unsupported platform"))
     }

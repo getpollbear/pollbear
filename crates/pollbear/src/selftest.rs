@@ -123,6 +123,8 @@ pub(crate) fn run(controller: Rc<Controller>, handle: PollBear, host: String) {
                 t.check("card belongs to the host window", s.attached, s);
                 t.check("card sits in the bottom-right corner", s.pinned, s);
                 t.check("showing the card did not take focus", !s.panel_has_focus, s);
+                let (framed, found) = t.controller.surface().debug_edge_and_shadow();
+                t.check_with("the card has its rounded edge and shadow", framed, found);
                 let events = t.events();
                 t.check_with(
                     "the card going up was reported",

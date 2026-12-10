@@ -20,12 +20,13 @@
 | Tauri | passes | passes |
 | SwiftUI, through the C interface | passes | not applicable |
 
-"Passes" means the scripted checks (see below), 59 of them. They show a card,
-resize and move the host, click an answer, show a card from another thread,
-and make one listener panic on purpose. Then they leave the asking to rules:
-a card that waits for its event and its delay, quiet, asking once, and the gap
-between cards. They pick a score, pick from a stacked list, and type an answer
-into a follow-up. Last, they take the host through full size and minimise.
+"Passes" means the scripted checks (see below), 60 of them. They show a card,
+look for its rounded edge and shadow, resize and move the host, click an
+answer, show a card from another thread, and make one listener panic on
+purpose. Then they leave the asking to rules: a card that waits for its event
+and its delay, quiet, asking once, and the gap between cards. They pick a
+score, pick from a stacked list, and type an answer into a follow-up. Last,
+they take the host through full size and minimise.
 After each step they confirm that the card is still pinned to the bottom-right
 corner and that the keyboard never left the host, except while the follow-up's
 text box was being typed into.
@@ -332,7 +333,11 @@ PollBear does not rate-limit.
   card.
 - **Windows:** an owned popup window with `WS_EX_NOACTIVATE`. Windows keeps it
   above its owner and hides it when the owner is minimised; a WinEvent hook
-  re-pins it when the owner moves or resizes. Drawing is GDI for now.
+  re-pins it when the owner moves or resizes. Drawing is GDI. GDI cannot draw
+  a smooth corner or a shadow, and Windows only rounds a window by itself on
+  some versions, so a second, click-through window around the card shows a
+  picture of its rounded edge and shadow. It looks the same on Windows 10 and
+  11, with or without a graphics card.
 
 Neither side uses a webview or an async runtime. What the card does and how it
 looks is written once and shared; each panel only draws and reports the

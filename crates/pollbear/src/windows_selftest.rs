@@ -8,8 +8,9 @@ use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleBitmap,
-    CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CLR_INVALID, COMPLEXREGION,
+    ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateRectRgn, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, GetPixel, GetWindowRgn, HDC,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC, SRCCOPY, ScreenToClient,
     SelectObject,
 };
@@ -27,8 +28,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONUP, WindowFromPoint,
 };
 
-use super::Panel;
-use crate::{Snapshot, layout};
+use super::{Panel, rgb};
+use crate::theme::Theme;
+use crate::{Snapshot, frame, layout};
 
 impl Panel {
     pub(crate) fn snapshot(&self) -> Snapshot {
@@ -277,68 +279,177 @@ impl Panel {
         }
     }
 
-    /// Save the card as it is on screen, text box included.
+    /// Whether the card's rounded edge and shadow are up around it, with
+    /// what was found. This looks at the screen itself, so it is only right
+    /// while nothing covers the card.
+    pub(crate) fn debug_edge_and_shadow(&self) -> (bool, String) {
+        let inner = &self.0;
+        let (card, frame) = (inner.hwnd.get(), inner.frame.get());
+        if card.is_null() || frame.is_null() {
+            return (false, "there is no frame around the card".to_owned());
+        }
+        // SAFETY: Win32 queries on our own windows and on the screen, with
+        // a region and a DC that are made and released here.
+        unsafe {
+            let (mut card_rect, mut frame_rect): (RECT, RECT) = (zeroed(), zeroed());
+            GetWindowRect(card, &mut card_rect);
+            GetWindowRect(frame, &mut frame_rect);
+            let (width, height) = (
+                card_rect.right - card_rect.left,
+                card_rect.bottom - card_rect.top,
+            );
+            let shape = frame::Shape::of_card(width, height, layout::RADIUS, inner.scale());
+            let margin = shape.margin();
+            let around = frame_rect.left == card_rect.left - margin
+                && frame_rect.top == card_rect.top - margin
+                && frame_rect.right == card_rect.right + margin
+                && frame_rect.bottom == card_rect.bottom + margin;
+            let visible = IsWindowVisible(frame) != 0;
+
+            // The card's own window is cut to a rounded shape.
+            let region = CreateRectRgn(0, 0, 0, 0);
+            let cut = GetWindowRgn(card, region) == COMPLEXREGION;
+            DeleteObject(region);
+
+            // On screen, the middle of the card's top edge is the hairline,
+            // and the corner of its box is not: the corner is rounded off.
+            let theme = Theme::for_dark(inner.dark.get());
+            let [red, green, blue] = rgb(theme.border.over(theme.background));
+            let hairline = u32::from(red) | u32::from(green) << 8 | u32::from(blue) << 16;
+            let screen = GetDC(null_mut());
+            let edge = GetPixel(screen, card_rect.left + width / 2, card_rect.top);
+            let corner = GetPixel(screen, card_rect.left, card_rect.top);
+            ReleaseDC(null_mut(), screen);
+            let edged = edge == hairline;
+            let rounded = corner != hairline && corner != CLR_INVALID;
+
+            (
+                visible && around && cut && edged && rounded,
+                format!(
+                    "visible={visible} around={around} cut={cut} edged={edged} rounded={rounded} \
+                     hairline={hairline:06x} edge={edge:06x} corner={corner:06x} margin={margin} \
+                     card={:?} frame={:?}",
+                    rect4(card_rect),
+                    rect4(frame_rect),
+                ),
+            )
+        }
+    }
+
+    /// Save a picture of the card. With its frame up, that is what is on
+    /// screen where the two are: the card with its edge and shadow, over
+    /// whatever is behind them. Without, it is the card's own window.
     pub(crate) fn debug_render_png(&self, path: &Path) -> io::Result<()> {
-        let hwnd = self.0.hwnd.get();
+        let inner = &self.0;
+        let (hwnd, frame) = (inner.hwnd.get(), inner.frame.get());
         if hwnd.is_null() {
             return Err(io::Error::other("the card's window is gone"));
         }
-        // SAFETY: GDI calls on DCs and a bitmap that are made and released
-        // here, with a buffer of the size the bitmap needs.
-        let (width, height, pixels) = unsafe {
+        // SAFETY: Win32 calls on our own windows and on DCs that are
+        // released here.
+        unsafe {
+            if !frame.is_null() && IsWindowVisible(frame) != 0 {
+                let mut rect: RECT = zeroed();
+                GetWindowRect(frame, &mut rect);
+                let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+                let screen = GetDC(null_mut());
+                let saved = save_picture(path, width, height, screen, |memory| {
+                    // CAPTUREBLT: include windows that are partly
+                    // see-through, which the frame is.
+                    BitBlt(
+                        memory,
+                        0,
+                        0,
+                        width,
+                        height,
+                        screen,
+                        rect.left,
+                        rect.top,
+                        SRCCOPY | CAPTUREBLT,
+                    );
+                });
+                ReleaseDC(null_mut(), screen);
+                return saved;
+            }
+
             let mut client: RECT = zeroed();
             GetClientRect(hwnd, &mut client);
             let (width, height) = (client.right, client.bottom);
-            if width <= 0 || height <= 0 {
-                return Err(io::Error::other("the card has no size"));
-            }
             let window_dc = GetDC(hwnd);
-            let memory_dc = CreateCompatibleDC(window_dc);
-            let bitmap = CreateCompatibleBitmap(window_dc, width, height);
-            let previous = SelectObject(memory_dc, bitmap);
-            // Ask for the window as Windows composes it, the text box
-            // inside it included, whether or not something covers it. If
-            // that is refused, copy what is on screen.
-            if PrintWindow(hwnd, memory_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT) == 0 {
-                BitBlt(memory_dc, 0, 0, width, height, window_dc, 0, 0, SRCCOPY);
-            }
-            SelectObject(memory_dc, previous);
-
-            let mut info: BITMAPINFO = zeroed();
-            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-            info.bmiHeader.biWidth = width;
-            // A negative height asks for the rows from the top.
-            info.bmiHeader.biHeight = -height;
-            info.bmiHeader.biPlanes = 1;
-            info.bmiHeader.biBitCount = 32;
-            info.bmiHeader.biCompression = BI_RGB;
-            let mut pixels = vec![0u8; width as usize * height as usize * 4];
-            let rows = GetDIBits(
-                memory_dc,
-                bitmap,
-                0,
-                height as u32,
-                pixels.as_mut_ptr().cast(),
-                &mut info,
-                DIB_RGB_COLORS,
-            );
-            DeleteObject(bitmap);
-            DeleteDC(memory_dc);
+            let saved = save_picture(path, width, height, window_dc, |memory| {
+                // Ask for the window as Windows composes it, the text box
+                // inside it included, whether or not something covers it.
+                // If that is refused, copy what is on screen.
+                if PrintWindow(hwnd, memory, PW_CLIENTONLY | PW_RENDERFULLCONTENT) == 0 {
+                    BitBlt(memory, 0, 0, width, height, window_dc, 0, 0, SRCCOPY);
+                }
+            });
             ReleaseDC(hwnd, window_dc);
-            if rows == 0 {
-                return Err(io::Error::other("the card's pixels could not be read"));
-            }
-            (width as u32, height as u32, pixels)
-        };
-        // Windows hands the pixels over as blue, green, red and a spare.
-        let rgb: Vec<u8> = pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]])
-            .collect();
-        std::fs::write(path, crate::png::encode_rgb(width, height, &rgb))
+            saved
+        }
     }
+}
+
+/// Make a bitmap of `width` by `height` pixels like those of `reference`,
+/// let `draw` fill it, and save it as a PNG.
+///
+/// # Safety
+/// `reference` must be a live DC.
+unsafe fn save_picture(
+    path: &Path,
+    width: i32,
+    height: i32,
+    reference: HDC,
+    draw: impl FnOnce(HDC),
+) -> io::Result<()> {
+    if width <= 0 || height <= 0 {
+        return Err(io::Error::other("there is nothing to take a picture of"));
+    }
+    // SAFETY: GDI calls on a DC and a bitmap that are made and released
+    // here, with a buffer of the size the bitmap needs.
+    let pixels = unsafe {
+        let memory = CreateCompatibleDC(reference);
+        let bitmap = CreateCompatibleBitmap(reference, width, height);
+        let previous = SelectObject(memory, bitmap);
+        draw(memory);
+        SelectObject(memory, previous);
+
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = width;
+        // A negative height asks for the rows from the top.
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        let rows = GetDIBits(
+            memory,
+            bitmap,
+            0,
+            height as u32,
+            pixels.as_mut_ptr().cast(),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        DeleteObject(bitmap);
+        DeleteDC(memory);
+        if rows == 0 {
+            return Err(io::Error::other("the pixels could not be read"));
+        }
+        pixels
+    };
+    // Windows hands the pixels over as blue, green, red and a spare.
+    let rgb: Vec<u8> = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]])
+        .collect();
+    std::fs::write(
+        path,
+        crate::png::encode_rgb(width as u32, height as u32, &rgb),
+    )
 }
 
 /// The window class of `hwnd`, for diagnostics.
