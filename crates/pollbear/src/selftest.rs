@@ -1,4 +1,4 @@
-//! Scripted checks for the Phase 0 spike.
+//! Scripted checks that run inside a real host.
 //!
 //! The script runs on the platform's own timers inside the host's event loop,
 //! so the same checks work in any host without the host having to cooperate.
@@ -9,7 +9,8 @@
 //!
 //! Environment:
 //! - `POLLBEAR_SELFTEST`       run the script (checked by the host)
-//! - `POLLBEAR_SELFTEST_FULL`  also go through full size and minimise
+//! - `POLLBEAR_SELFTEST_FULL`  also: show from another thread, a panicking
+//!   sink, full size and minimise
 //! - `POLLBEAR_SELFTEST_OUT`   also write the report to this file
 //! - `POLLBEAR_SELFTEST_PNG`   path prefix for pictures of the card itself
 
@@ -17,10 +18,13 @@ use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
+use crate::controller::Controller;
 use crate::layout::Hit;
-use crate::platform::Panel;
-use crate::{Card, Event, Snapshot};
+use crate::survey::{AnswerValue, Event, Sink, Survey};
+use crate::{PollBear, Snapshot};
 
 struct Check {
     name: &'static str,
@@ -29,9 +33,13 @@ struct Check {
 }
 
 struct Test {
-    panel: Panel,
+    controller: Rc<Controller>,
+    /// The public handle, for the stages that go through it.
+    handle: PollBear,
     host: String,
-    events: Rc<RefCell<Vec<Event>>>,
+    events: Arc<Mutex<Vec<Event>>>,
+    /// When set, the next event makes one sink panic.
+    panic_on_next_event: Arc<AtomicBool>,
     checks: RefCell<Vec<Check>>,
     notes: RefCell<Vec<(&'static str, String)>>,
     host_had_focus: Cell<bool>,
@@ -44,11 +52,40 @@ struct Stage {
     check: fn(&Test, &Snapshot),
 }
 
-pub(crate) fn run(panel: Panel, host: String) {
+/// Panics once when armed. Registered before the recorder, so a pass shows
+/// that a panic in one sink does not stop the next from hearing the event.
+struct PanicWhenArmed(Arc<AtomicBool>);
+
+impl Sink for PanicWhenArmed {
+    fn event(&mut self, _event: &Event) {
+        if self.0.swap(false, Ordering::SeqCst) {
+            panic!("pollbear selftest: this sink panics on purpose");
+        }
+    }
+}
+
+struct Recorder(Arc<Mutex<Vec<Event>>>);
+
+impl Sink for Recorder {
+    fn event(&mut self, event: &Event) {
+        if let Ok(mut events) = self.0.lock() {
+            events.push(event.clone());
+        }
+    }
+}
+
+pub(crate) fn run(controller: Rc<Controller>, handle: PollBear, host: String) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let panic_on_next_event = Arc::new(AtomicBool::new(false));
+    controller.add_sink(Box::new(PanicWhenArmed(panic_on_next_event.clone())));
+    controller.add_sink(Box::new(Recorder(events.clone())));
+
     let test = Rc::new(Test {
-        panel,
+        controller,
+        handle,
         host,
-        events: Rc::new(RefCell::new(Vec::new())),
+        events,
+        panic_on_next_event,
         checks: RefCell::new(Vec::new()),
         notes: RefCell::new(Vec::new()),
         host_had_focus: Cell::new(false),
@@ -60,12 +97,12 @@ pub(crate) fn run(panel: Panel, host: String) {
         // small screen can leave the card under the taskbar, where a click
         // lands on the taskbar instead.
         Stage {
-            act: |t| t.panel.debug_place_host(800.0, 560.0),
+            act: |t| t.controller.surface().debug_place_host(800.0, 560.0),
             settle_ms: 600,
             check: |_, _| {},
         },
         Stage {
-            act: show_card,
+            act: |t| t.controller.show(survey()),
             settle_ms: 700,
             check: |t, s| {
                 t.note("app_active", s.app_active.to_string());
@@ -78,12 +115,12 @@ pub(crate) fn run(panel: Panel, host: String) {
             },
         },
         Stage {
-            act: |t| t.panel.debug_resize_host(80.0, 50.0),
+            act: |t| t.controller.surface().debug_resize_host(80.0, 50.0),
             settle_ms: 700,
             check: |t, s| t.check("card stays pinned after the host is resized", s.pinned, s),
         },
         Stage {
-            act: |t| t.panel.debug_move_host(40.0, 30.0),
+            act: |t| t.controller.surface().debug_move_host(40.0, 30.0),
             settle_ms: 700,
             check: |t, s| t.check("card stays pinned after the host is moved", s.pinned, s),
         },
@@ -92,20 +129,20 @@ pub(crate) fn run(panel: Panel, host: String) {
         Stage {
             act: |t| {
                 t.render("question");
-                if let Some(how) = t.panel.debug_click(Hit::Option(2)) {
-                    t.note("click", how);
-                }
+                t.click(Hit::Option(2));
             },
             settle_ms: 700,
             check: |t, s| {
-                let events = t.events.borrow().clone();
-                let expected = [Event::Answered {
-                    index: 2,
-                    label: "Good".to_owned(),
-                }];
+                let events = t.events();
+                let reached = matches!(
+                    events.as_slice(),
+                    [Event::Answered(answer)]
+                        if answer.survey_id == "selftest"
+                            && answer.value == AnswerValue::Choice { index: 2, label: "Good".to_owned() }
+                );
                 t.check_with(
                     "the click reached the card",
-                    events == expected,
+                    reached,
                     format!("events={events:?}"),
                 );
                 t.check(
@@ -137,17 +174,63 @@ pub(crate) fn run(panel: Panel, host: String) {
 
     if std::env::var_os("POLLBEAR_SELFTEST_FULL").is_some() {
         stages.extend([
+            // Through the public handle, from a thread that is not the UI
+            // thread: the request has to travel to the UI thread to work.
             Stage {
-                act: show_card,
-                settle_ms: 700,
-                check: |t, s| {
-                    t.check("card can be shown a second time", s.panel_visible, s);
-                    t.check("card is pinned when shown again", s.pinned, s);
+                act: |t| {
+                    let handle = t.handle.clone();
+                    std::thread::spawn(move || handle.show(survey()));
                 },
+                settle_ms: 900,
+                check: |t, s| {
+                    t.check(
+                        "a card shown from another thread appears",
+                        s.panel_visible,
+                        s,
+                    );
+                    t.check("a card shown from another thread is pinned", s.pinned, s);
+                    t.check_with(
+                        "the handle reports the card as showing",
+                        t.handle.is_visible(),
+                        String::new(),
+                    );
+                },
+            },
+            Stage {
+                act: |t| {
+                    eprintln!("pollbear selftest: the panic reported next is deliberate");
+                    t.panic_on_next_event.store(true, Ordering::SeqCst);
+                    t.click(Hit::Option(0));
+                },
+                settle_ms: 700,
+                check: |t, _| {
+                    let events = t.events();
+                    t.check_with(
+                        "an answer still arrives after another sink panics",
+                        events.len() == 2 && !t.panic_on_next_event.load(Ordering::SeqCst),
+                        format!("events={events:?}"),
+                    );
+                },
+            },
+            Stage {
+                act: |_| {},
+                settle_ms: 2000,
+                check: |t, s| {
+                    t.check(
+                        "card still removes itself after a sink panicked",
+                        !s.panel_visible,
+                        s,
+                    );
+                },
+            },
+            Stage {
+                act: |t| t.controller.show(survey()),
+                settle_ms: 700,
+                check: |t, s| t.check("card can be shown again", s.panel_visible, s),
             },
             // Full size is native fullscreen on macOS and maximised on Windows.
             Stage {
-                act: |t| t.panel.debug_set_zoomed(true),
+                act: |t| t.controller.surface().debug_set_zoomed(true),
                 settle_ms: 2500,
                 check: |t, s| {
                     t.check(
@@ -159,7 +242,7 @@ pub(crate) fn run(panel: Panel, host: String) {
                 },
             },
             Stage {
-                act: |t| t.panel.debug_set_zoomed(false),
+                act: |t| t.controller.surface().debug_set_zoomed(false),
                 settle_ms: 2500,
                 check: |t, s| {
                     t.check(
@@ -171,7 +254,7 @@ pub(crate) fn run(panel: Panel, host: String) {
                 },
             },
             Stage {
-                act: |t| t.panel.debug_set_minimized(true),
+                act: |t| t.controller.surface().debug_set_minimized(true),
                 settle_ms: 1800,
                 check: |t, s| {
                     t.check(
@@ -182,7 +265,7 @@ pub(crate) fn run(panel: Panel, host: String) {
                 },
             },
             Stage {
-                act: |t| t.panel.debug_set_minimized(false),
+                act: |t| t.controller.surface().debug_set_minimized(false),
                 settle_ms: 1800,
                 check: |t, s| {
                     t.check(
@@ -194,10 +277,15 @@ pub(crate) fn run(panel: Panel, host: String) {
                 },
             },
             Stage {
-                act: |t| t.panel.hide(),
+                act: |t| t.handle.hide(),
                 settle_ms: 400,
                 check: |t, s| {
                     t.check("card goes away when the host hides it", !s.panel_visible, s);
+                    t.check_with(
+                        "the handle reports the card as hidden",
+                        !t.handle.is_visible(),
+                        String::new(),
+                    );
                 },
             },
         ]);
@@ -206,16 +294,15 @@ pub(crate) fn run(panel: Panel, host: String) {
     // Let the host finish putting its window on screen first.
     let stages = Rc::new(stages);
     let first = test.clone();
-    test.panel
-        .after(700, Box::new(move || run_stage(first, stages, 0)));
+    crate::controller::Surface::after(
+        test.controller.surface(),
+        700,
+        Box::new(move || run_stage(first, stages, 0)),
+    );
 }
 
-fn show_card(test: &Test) {
-    let events = test.events.clone();
-    test.panel.show(
-        Card::new("How was that export?", ["Bad", "Fine", "Good"]),
-        Box::new(move |event| events.borrow_mut().push(event)),
-    );
+fn survey() -> Survey {
+    Survey::choice("selftest", "How was that export?", ["Bad", "Fine", "Good"])
 }
 
 fn run_stage(test: Rc<Test>, stages: Rc<Vec<Stage>>, index: usize) {
@@ -224,11 +311,12 @@ fn run_stage(test: Rc<Test>, stages: Rc<Vec<Stage>>, index: usize) {
     };
     (stage.act)(&test);
     let settle_ms = stage.settle_ms;
-    let panel = test.panel.clone();
-    panel.after(
+    let controller = test.controller.clone();
+    crate::controller::Surface::after(
+        controller.surface(),
         settle_ms,
         Box::new(move || {
-            let snapshot = test.panel.snapshot();
+            let snapshot = test.controller.surface().snapshot();
             (stages[index].check)(&test, &snapshot);
             run_stage(test, stages, index + 1);
         }),
@@ -236,6 +324,22 @@ fn run_stage(test: Rc<Test>, stages: Rc<Vec<Stage>>, index: usize) {
 }
 
 impl Test {
+    fn events(&self) -> Vec<Event> {
+        self.events.lock().map(|e| e.clone()).unwrap_or_default()
+    }
+
+    /// Click the middle of a control on the card.
+    fn click(&self, hit: Hit) {
+        let Some(rect) = self.controller.rect_of(hit) else {
+            self.note("click", "nothing to click".to_owned());
+            return;
+        };
+        let (x, y) = rect.center();
+        if let Some(how) = self.controller.surface().debug_click_at(x, y) {
+            self.note("click", how);
+        }
+    }
+
     fn note(&self, key: &'static str, value: String) {
         self.notes.borrow_mut().push((key, value));
     }
@@ -262,7 +366,7 @@ impl Test {
             let mut path = PathBuf::from(prefix).into_os_string();
             path.push(format!("-{suffix}.png"));
             let path = PathBuf::from(path);
-            if let Err(e) = self.panel.debug_render_png(&path) {
+            if let Err(e) = self.controller.surface().debug_render_png(&path) {
                 self.note("png_error", e.to_string());
             }
         }

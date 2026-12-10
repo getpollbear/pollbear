@@ -8,4 +8,4 @@ publish.workspace = true
 
 [dependencies]
 eframe = "0.38.0"
-pollbear = { path = "../../crates/pollbear" }
+pollbear = { path = "../../crates/pollbear", features = ["selftest"] }

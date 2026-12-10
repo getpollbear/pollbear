@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-pollbear = { path = "../../crates/pollbear" }
+pollbear = { path = "../../crates/pollbear", features = ["selftest"] }
 tauri = "2.13.0"
 
 [build-dependencies]

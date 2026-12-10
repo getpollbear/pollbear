@@ -8,4 +8,4 @@ publish.workspace = true
 
 [dependencies]
 iced = "0.14.0"
-pollbear = { path = "../../crates/pollbear" }
+pollbear = { path = "../../crates/pollbear", features = ["selftest"] }

@@ -1,15 +1,20 @@
 //! Stand-in for platforms without a panel yet. `attach` always fails, so the
 //! other methods are never reached.
 
+#[cfg(feature = "selftest")]
 use std::io;
+#[cfg(feature = "selftest")]
 use std::path::Path;
+use std::rc::Weak;
 
 use raw_window_handle::RawWindowHandle;
 
-use crate::layout::Hit;
-use crate::{Card, Error, Event, Snapshot};
+use crate::Error;
+#[cfg(feature = "selftest")]
+use crate::Snapshot;
+use crate::controller::{Controller, Surface};
+use crate::paint::FontRole;
 
-#[derive(Clone)]
 pub(crate) struct Panel;
 
 impl Panel {
@@ -17,19 +22,20 @@ impl Panel {
         Err(Error::UnsupportedPlatform)
     }
 
-    pub(crate) fn show(&self, _card: Card, _on_event: Box<dyn FnMut(Event)>) {}
+    pub(crate) fn connect(&self, _controller: Weak<Controller>) {}
 
-    pub(crate) fn hide(&self) {}
-
-    pub(crate) fn is_visible(&self) -> bool {
-        false
+    pub(crate) fn ui_thread(&self) -> UiThread {
+        UiThread
     }
+}
 
-    pub(crate) fn after(&self, _ms: u64, _f: Box<dyn FnOnce()>) {}
-
+#[cfg(feature = "selftest")]
+impl Panel {
     pub(crate) fn snapshot(&self) -> Snapshot {
         Snapshot::default()
     }
+
+    pub(crate) fn debug_place_host(&self, _width: f64, _height: f64) {}
 
     pub(crate) fn debug_resize_host(&self, _dw: f64, _dh: f64) {}
 
@@ -39,13 +45,34 @@ impl Panel {
 
     pub(crate) fn debug_set_minimized(&self, _on: bool) {}
 
-    pub(crate) fn debug_place_host(&self, _width: f64, _height: f64) {}
-
-    pub(crate) fn debug_click(&self, _hit: Hit) -> Option<String> {
+    pub(crate) fn debug_click_at(&self, _x: f64, _y: f64) -> Option<String> {
         None
     }
 
     pub(crate) fn debug_render_png(&self, _path: &Path) -> io::Result<()> {
         Err(io::Error::other("unsupported platform"))
+    }
+}
+
+impl Surface for Panel {
+    fn text_height(&self, _text: &str, _font: FontRole, _max_width: f64) -> f64 {
+        0.0
+    }
+
+    fn present(&self, _width: f64, _height: f64) {}
+
+    fn dismiss(&self) {}
+
+    fn redraw(&self) {}
+
+    fn after(&self, _ms: u64, _f: Box<dyn FnOnce()>) {}
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UiThread;
+
+impl UiThread {
+    pub(crate) fn run(&self, f: Box<dyn FnOnce() + Send>) {
+        f();
     }
 }

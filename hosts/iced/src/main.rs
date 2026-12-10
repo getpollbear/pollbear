@@ -3,18 +3,9 @@
 //! Run it normally to see and click the card, or with `POLLBEAR_SELFTEST=1`
 //! to run the scripted checks and exit.
 
-use std::cell::RefCell;
-
 use iced::widget::{column, text, text_input};
 use iced::{Element, Task, window};
-use pollbear::{Card, PollBear};
-
-thread_local! {
-    /// iced only lends the window handle inside a closure whose result must
-    /// be `Send`. PollBear is tied to the UI thread, so it cannot travel back
-    /// through a message; park it on the UI thread instead.
-    static BEAR: RefCell<Option<PollBear>> = const { RefCell::new(None) };
-}
+use pollbear::{PollBear, Survey};
 
 /// Widget id of the text field, so it can be focused at startup.
 const DRAFT: &str = "draft";
@@ -23,27 +14,33 @@ const DRAFT: &str = "draft";
 struct App {
     draft: String,
     status: String,
+    /// Kept so the card lives as long as the app does.
+    bear: Option<PollBear>,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
     Opened(window::Id),
-    Attached(Result<(), String>),
+    Attached(Result<PollBear, String>),
     DraftChanged(String),
 }
 
-fn attach(window: &dyn window::Window) -> Result<(), String> {
+/// iced lends the window handle inside a closure on the UI thread, which is
+/// where PollBear has to attach. The handle it returns can then travel back
+/// to the app in a message like any other value.
+fn attach(window: &dyn window::Window) -> Result<PollBear, String> {
     let bear = PollBear::attach(window).map_err(|e| e.to_string())?;
     if PollBear::selftest_requested() {
         bear.run_selftest("iced");
     } else {
-        bear.show(
-            Card::new("How was that export?", ["Bad", "Fine", "Good"]),
-            |event| println!("pollbear: {event:?}"),
-        );
+        bear.on_event(|event| println!("pollbear: {event:?}"));
+        bear.show(Survey::choice(
+            "export-quality",
+            "How was that export?",
+            ["Bad", "Fine", "Good"],
+        ));
     }
-    BEAR.with(|slot| *slot.borrow_mut() = Some(bear));
-    Ok(())
+    Ok(bear)
 }
 
 fn update(app: &mut App, message: Message) -> Task<Message> {
@@ -52,11 +49,13 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             window::run(id, attach).map(Message::Attached),
             iced::widget::operation::focus(DRAFT),
         ]),
-        Message::Attached(result) => {
-            app.status = match result {
-                Ok(()) => "PollBear attached".to_owned(),
-                Err(e) => format!("attach failed: {e}"),
-            };
+        Message::Attached(Ok(bear)) => {
+            app.bear = Some(bear);
+            app.status = "PollBear attached".to_owned();
+            Task::none()
+        }
+        Message::Attached(Err(e)) => {
+            app.status = format!("attach failed: {e}");
             Task::none()
         }
         Message::DraftChanged(draft) => {

@@ -9,10 +9,12 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 
-cargo build --manifest-path "$root/Cargo.toml" -p pollbear-ffi --release
+# The selftest feature adds the entry points this host uses for its scripted
+# checks; a real app would leave it off.
+cargo build --manifest-path "$root/Cargo.toml" -p pollbear-ffi --release --features selftest
 
 mkdir -p "$here/build"
-swiftc -O -parse-as-library \
+swiftc -O -parse-as-library -Xcc -DPOLLBEAR_SELFTEST \
     -import-objc-header "$root/crates/pollbear-ffi/include/pollbear.h" \
     "$here/main.swift" \
     "$root/target/release/libpollbear_ffi.a" \

@@ -8,5 +8,5 @@ publish.workspace = true
 default-run = "host-winit"
 
 [dependencies]
-pollbear = { path = "../../crates/pollbear" }
+pollbear = { path = "../../crates/pollbear", features = ["selftest"] }
 winit = "0.30.13"

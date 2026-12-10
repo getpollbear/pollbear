@@ -3,7 +3,7 @@
 //! Units are logical points with a top-left origin. The platform layer scales
 //! them to pixels and flips the axis where it needs to.
 
-use crate::Card;
+use crate::survey::Question;
 
 /// Card width.
 pub(crate) const WIDTH: f64 = 300.0;
@@ -81,6 +81,7 @@ impl Layout {
             .map(Hit::Option)
     }
 
+    #[cfg(any(test, feature = "selftest"))]
     pub fn rect_of(&self, hit: Hit) -> Option<Rect> {
         match hit {
             Hit::Close => Some(self.close),
@@ -92,7 +93,7 @@ impl Layout {
 /// Lay the card out. `question_height(text, max_width)` returns the height of
 /// the question once wrapped to `max_width`.
 pub(crate) fn compute(
-    card: &Card,
+    question: &Question,
     phase: Phase,
     question_height: &dyn Fn(&str, f64) -> f64,
 ) -> Layout {
@@ -114,8 +115,8 @@ pub(crate) fn compute(
     }
 
     let question_w = inner - CLOSE - GAP;
-    let question_h = question_height(&card.question, question_w).ceil().max(16.0);
-    let question = Rect {
+    let question_h = question_height(&question.text, question_w).ceil().max(16.0);
+    let question_rect = Rect {
         x: PAD_X,
         y: PAD_Y,
         w: question_w,
@@ -131,9 +132,10 @@ pub(crate) fn compute(
     };
 
     let row_y = PAD_Y + question_h.max(CLOSE - 2.0) + ROW_GAP;
-    let count = card.options.len().max(1) as f64;
+    let option_count = question.options().len();
+    let count = option_count.max(1) as f64;
     let button_w = (inner - GAP * (count - 1.0)) / count;
-    let options = (0..card.options.len())
+    let options = (0..option_count)
         .map(|i| Rect {
             x: PAD_X + i as f64 * (button_w + GAP),
             y: row_y,
@@ -146,7 +148,7 @@ pub(crate) fn compute(
         phase,
         width: WIDTH,
         height: row_y + BUTTON_H + PAD_Y,
-        question,
+        question: question_rect,
         close,
         options,
         thanks: Rect::default(),
@@ -157,8 +159,8 @@ pub(crate) fn compute(
 mod tests {
     use super::*;
 
-    fn card() -> Card {
-        Card::new("How was that export?", ["Bad", "Fine", "Good"])
+    fn card() -> Question {
+        Question::choice("How was that export?", ["Bad", "Fine", "Good"])
     }
 
     #[test]

@@ -10,6 +10,10 @@ publish.workspace = true
 name = "pollbear_ffi"
 crate-type = ["staticlib", "cdylib"]
 
+[features]
+# Exports the self-test entry points. See the `selftest` feature of pollbear.
+selftest = ["pollbear/selftest"]
+
 [dependencies]
 pollbear = { path = "../pollbear" }
 raw-window-handle = "0.6.2"

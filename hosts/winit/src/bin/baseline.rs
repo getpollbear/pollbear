@@ -1,5 +1,5 @@
-//! The winit host with PollBear left out, so the size PollBear adds to a
-//! release binary can be measured as `host-winit` minus `baseline`.
+//! The winit host with PollBear left out. `plain` minus `baseline` is the size
+//! PollBear adds to a shipping binary.
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;

@@ -36,8 +36,9 @@ jobs:
       - name: Toolchain
         run: rustup update stable && rustup default stable
 
+      # Twice: as an app would build it, and with the self-test compiled in.
       - name: Unit tests
-        run: cargo test -p pollbear
+        run: cargo test -p pollbear && cargo test -p pollbear --features selftest
 
       # One build for every host. The self-test steps run the binaries it
       # produces directly: `cargo run -p <one host>` would resolve features
@@ -93,7 +94,9 @@ jobs:
           Add-Type -AssemblyName System.Drawing
           New-Item -ItemType Directory -Force pictures | Out-Null
           foreach ($name in 'winit', 'egui', 'iced', 'tauri') {
-            $process = Start-Process -FilePath "target\debug\host-$name.exe" -PassThru
+            # -NoNewWindow: otherwise each host gets its own console window,
+            # which can open on top of the window being photographed.
+            $process = Start-Process -FilePath "target\debug\host-$name.exe" -PassThru -NoNewWindow
             Start-Sleep -Seconds 6
             $screen = [System.Windows.Forms.SystemInformation]::VirtualScreen
             $bitmap = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height

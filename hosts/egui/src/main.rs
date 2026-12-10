@@ -5,7 +5,7 @@
 //! to run the scripted checks and exit.
 
 use eframe::egui;
-use pollbear::{Card, PollBear};
+use pollbear::{PollBear, Survey};
 
 #[derive(Default)]
 struct App {
@@ -26,10 +26,12 @@ impl App {
                 if PollBear::selftest_requested() {
                     bear.run_selftest("egui");
                 } else {
-                    bear.show(
-                        Card::new("How was that export?", ["Bad", "Fine", "Good"]),
-                        |event| println!("pollbear: {event:?}"),
-                    );
+                    bear.on_event(|event| println!("pollbear: {event:?}"));
+                    bear.show(Survey::choice(
+                        "export-quality",
+                        "How was that export?",
+                        ["Bad", "Fine", "Good"],
+                    ));
                 }
                 self.status = "PollBear attached".to_owned();
                 self.bear = Some(bear);

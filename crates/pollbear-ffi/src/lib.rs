@@ -1,12 +1,15 @@
 //! C interface to PollBear. See `include/pollbear.h`.
 //!
-//! Every function must be called on the UI thread (the main thread on macOS).
+//! The attach functions must be called on the UI thread (the main thread on
+//! macOS). Everything else may be called from any thread. No function here
+//! lets a Rust panic cross into the caller.
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::num::NonZeroIsize;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 
-use pollbear::{Card, Event, PollBear};
+use pollbear::{AnswerValue, Event, PollBear, Survey};
 use raw_window_handle::{AppKitWindowHandle, RawWindowHandle, Win32WindowHandle};
 
 /// Opaque handle to a card attached to one host window.
@@ -18,9 +21,30 @@ pub const POLLBEAR_ANSWERED: i32 = 0;
 pub const POLLBEAR_DISMISSED: i32 = 1;
 
 /// Called on the UI thread. `event` is `POLLBEAR_ANSWERED` (with the option's
-/// index) or `POLLBEAR_DISMISSED` (with index -1).
-pub type PollBearCallback =
-    Option<unsafe extern "C" fn(event: i32, index: i32, context: *mut c_void)>;
+/// index) or `POLLBEAR_DISMISSED` (with index -1). `survey_id` is only valid
+/// for the duration of the call.
+pub type PollBearCallback = Option<
+    unsafe extern "C" fn(event: i32, survey_id: *const c_char, index: i32, context: *mut c_void),
+>;
+
+/// The host's context pointer, carried to the UI thread with its callback.
+struct Context(*mut c_void);
+
+// SAFETY: the pointer is never dereferenced here. It is only handed back to
+// the host's own callback, on the UI thread, which is what the C interface
+// promises.
+unsafe impl Send for Context {}
+
+impl Context {
+    fn get(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+/// Run `f`; if it panics, return `fallback` instead of unwinding into C.
+fn guard<R>(fallback: R, f: impl FnOnce() -> R) -> R {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
+}
 
 fn into_handle(raw: RawWindowHandle) -> *mut PollBearPanel {
     // SAFETY: the callers below pass on their own callers' promise that the
@@ -34,85 +58,124 @@ fn into_handle(raw: RawWindowHandle) -> *mut PollBearPanel {
     }
 }
 
-/// Attach to the window that contains `ns_view` (an `NSView *`).
-/// Returns null on failure.
+/// # Safety
+/// `text` must be null or NUL-terminated.
+unsafe fn string_from(text: *const c_char) -> Option<String> {
+    if text.is_null() {
+        return None;
+    }
+    // SAFETY: per this function's contract.
+    Some(
+        unsafe { CStr::from_ptr(text) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// Attach to the window that contains `ns_view` (an `NSView *`). Call on the
+/// main thread. Returns null on failure.
 ///
 /// # Safety
 /// `ns_view` must be null or a live `NSView`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pollbear_attach_ns_view(ns_view: *mut c_void) -> *mut PollBearPanel {
-    match NonNull::new(ns_view) {
+    guard(std::ptr::null_mut(), || match NonNull::new(ns_view) {
         Some(view) => into_handle(RawWindowHandle::AppKit(AppKitWindowHandle::new(view))),
         None => std::ptr::null_mut(),
-    }
+    })
 }
 
-/// Attach to a top-level window given its `HWND`. Returns null on failure.
+/// Attach to a top-level window given its `HWND`. Call on the window's own
+/// thread. Returns null on failure.
 ///
 /// # Safety
 /// `hwnd` must be null or a live window handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pollbear_attach_hwnd(hwnd: *mut c_void) -> *mut PollBearPanel {
-    match NonZeroIsize::new(hwnd as isize) {
-        Some(hwnd) => into_handle(RawWindowHandle::Win32(Win32WindowHandle::new(hwnd))),
-        None => std::ptr::null_mut(),
-    }
+    guard(std::ptr::null_mut(), || {
+        match NonZeroIsize::new(hwnd as isize) {
+            Some(hwnd) => into_handle(RawWindowHandle::Win32(Win32WindowHandle::new(hwnd))),
+            None => std::ptr::null_mut(),
+        }
+    })
 }
 
-/// Show a card. The strings are copied before this returns.
+/// Call `callback` on the UI thread whenever someone answers or dismisses a
+/// card. Each call adds a listener; none are replaced.
 ///
 /// # Safety
-/// `panel` must come from an attach function and not be freed. `question` and
-/// each of the `option_count` entries of `options` must be NUL-terminated
-/// UTF-8. `context` is passed back to `callback` untouched and must stay
-/// valid for as long as the card can call it.
+/// `panel` must be null or come from an attach function and not be freed.
+/// `context` is passed back to `callback` untouched and must stay valid for
+/// as long as the panel exists.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pollbear_show(
+pub unsafe extern "C" fn pollbear_on_event(
     panel: *mut PollBearPanel,
-    question: *const c_char,
-    options: *const *const c_char,
-    option_count: usize,
     callback: PollBearCallback,
     context: *mut c_void,
 ) {
-    // SAFETY: per this function's contract.
-    let Some(panel) = (unsafe { panel.as_ref() }) else {
-        return;
-    };
-    if question.is_null() || (options.is_null() && option_count > 0) {
-        return;
-    }
-    // SAFETY: per this function's contract.
-    let question = unsafe { CStr::from_ptr(question) }
-        .to_string_lossy()
-        .into_owned();
-    let labels: Vec<String> = (0..option_count)
-        .filter_map(|i| {
-            // SAFETY: `options` holds `option_count` entries.
-            let entry = unsafe { *options.add(i) };
-            if entry.is_null() {
-                None
-            } else {
-                // SAFETY: per this function's contract.
-                Some(
-                    unsafe { CStr::from_ptr(entry) }
-                        .to_string_lossy()
-                        .into_owned(),
-                )
-            }
-        })
-        .collect();
-
-    panel.bear.show(Card::new(question, labels), move |event| {
+    guard((), || {
+        // SAFETY: per this function's contract.
+        let Some(panel) = (unsafe { panel.as_ref() }) else {
+            return;
+        };
         let Some(callback) = callback else {
             return;
         };
-        let (kind, index) = match event {
-            Event::Answered { index, .. } => (POLLBEAR_ANSWERED, index as i32),
-            Event::Dismissed => (POLLBEAR_DISMISSED, -1),
+        let context = Context(context);
+        panel.bear.on_event(move |event| {
+            let (kind, index) = match event {
+                Event::Answered(answer) => match &answer.value {
+                    AnswerValue::Choice { index, .. } => (POLLBEAR_ANSWERED, *index as i32),
+                    _ => return,
+                },
+                Event::Dismissed { .. } => (POLLBEAR_DISMISSED, -1),
+                _ => return,
+            };
+            let Ok(survey_id) = CString::new(event.survey_id()) else {
+                return;
+            };
+            // SAFETY: the host supplied this function pointer and context,
+            // and this closure runs on the UI thread.
+            unsafe { callback(kind, survey_id.as_ptr(), index, context.get()) };
+        });
+    });
+}
+
+/// Show a card with a row of one-click answers. The strings are copied
+/// before this returns.
+///
+/// # Safety
+/// `panel` must be null or come from an attach function and not be freed.
+/// `survey_id`, `question` and each of the `option_count` entries of
+/// `options` must be NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pollbear_show(
+    panel: *mut PollBearPanel,
+    survey_id: *const c_char,
+    question: *const c_char,
+    options: *const *const c_char,
+    option_count: usize,
+) {
+    guard((), || {
+        // SAFETY: per this function's contract.
+        let Some(panel) = (unsafe { panel.as_ref() }) else {
+            return;
         };
-        // SAFETY: the host supplied this function pointer and context.
-        unsafe { callback(kind, index, context) };
+        // SAFETY: per this function's contract.
+        let (Some(survey_id), Some(question)) = (unsafe { string_from(survey_id) }, unsafe {
+            string_from(question)
+        }) else {
+            return;
+        };
+        if options.is_null() && option_count > 0 {
+            return;
+        }
+        let labels: Vec<String> = (0..option_count)
+            // SAFETY: `options` holds `option_count` entries, each null or
+            // NUL-terminated.
+            .filter_map(|i| unsafe { string_from(*options.add(i)) })
+            .collect();
+        panel.bear.show(Survey::choice(survey_id, question, labels));
     });
 }
 
@@ -122,10 +185,12 @@ pub unsafe extern "C" fn pollbear_show(
 /// `panel` must be null or come from an attach function and not be freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pollbear_hide(panel: *mut PollBearPanel) {
-    // SAFETY: per this function's contract.
-    if let Some(panel) = unsafe { panel.as_ref() } {
-        panel.bear.hide();
-    }
+    guard((), || {
+        // SAFETY: per this function's contract.
+        if let Some(panel) = unsafe { panel.as_ref() } {
+            panel.bear.hide();
+        }
+    });
 }
 
 /// Remove the card and release the handle.
@@ -135,36 +200,37 @@ pub unsafe extern "C" fn pollbear_hide(panel: *mut PollBearPanel) {
 /// again afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pollbear_free(panel: *mut PollBearPanel) {
-    if !panel.is_null() {
-        // SAFETY: per this function's contract; the pointer came from Box::into_raw.
-        drop(unsafe { Box::from_raw(panel) });
-    }
+    guard((), || {
+        if !panel.is_null() {
+            // SAFETY: per this function's contract; the pointer came from
+            // Box::into_raw.
+            drop(unsafe { Box::from_raw(panel) });
+        }
+    });
 }
 
 /// True when the `POLLBEAR_SELFTEST` environment variable is set.
+#[cfg(feature = "selftest")]
 #[unsafe(no_mangle)]
 pub extern "C" fn pollbear_selftest_requested() -> bool {
-    PollBear::selftest_requested()
+    guard(false, PollBear::selftest_requested)
 }
 
-/// Run the scripted spike checks, print a JSON report, and exit the process.
+/// Run the scripted checks, print a JSON report, and exit the process.
 ///
 /// # Safety
-/// `panel` must come from an attach function and not be freed. `host` must be
-/// null or NUL-terminated UTF-8.
+/// `panel` must be null or come from an attach function and not be freed.
+/// `host` must be null or NUL-terminated UTF-8.
+#[cfg(feature = "selftest")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pollbear_run_selftest(panel: *mut PollBearPanel, host: *const c_char) {
-    // SAFETY: per this function's contract.
-    let Some(panel) = (unsafe { panel.as_ref() }) else {
-        return;
-    };
-    let host = if host.is_null() {
-        "c".to_owned()
-    } else {
+    guard((), || {
         // SAFETY: per this function's contract.
-        unsafe { CStr::from_ptr(host) }
-            .to_string_lossy()
-            .into_owned()
-    };
-    panel.bear.run_selftest(&host);
+        let Some(panel) = (unsafe { panel.as_ref() }) else {
+            return;
+        };
+        // SAFETY: per this function's contract.
+        let host = unsafe { string_from(host) }.unwrap_or_else(|| "c".to_owned());
+        panel.bear.run_selftest(&host);
+    });
 }

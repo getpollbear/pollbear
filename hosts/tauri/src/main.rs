@@ -4,16 +4,8 @@
 //! Run it normally to see and click the card, or with `POLLBEAR_SELFTEST=1`
 //! to run the scripted checks and exit.
 
-use std::cell::RefCell;
-
-use pollbear::{Card, PollBear};
+use pollbear::{PollBear, Survey};
 use tauri::Manager;
-
-thread_local! {
-    /// Tauri's managed state must be `Send + Sync`. PollBear is tied to the
-    /// UI thread, so park it there instead.
-    static BEAR: RefCell<Option<PollBear>> = const { RefCell::new(None) };
-}
 
 /// The page reports what is typed, so a test can see that typing carried on.
 #[tauri::command]
@@ -32,12 +24,16 @@ fn main() {
             if PollBear::selftest_requested() {
                 bear.run_selftest("tauri");
             } else {
-                bear.show(
-                    Card::new("How was that export?", ["Bad", "Fine", "Good"]),
-                    |event| println!("pollbear: {event:?}"),
-                );
+                bear.on_event(|event| println!("pollbear: {event:?}"));
+                bear.show(Survey::choice(
+                    "export-quality",
+                    "How was that export?",
+                    ["Bad", "Fine", "Good"],
+                ));
             }
-            BEAR.with(|slot| *slot.borrow_mut() = Some(bear));
+            // Ordinary managed state: any command can now reach the card
+            // with `State<PollBear>`.
+            app.manage(bear);
             Ok(())
         })
         .run(tauri::generate_context!())

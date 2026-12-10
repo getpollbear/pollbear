@@ -24,6 +24,15 @@ final class Bear {
             return
         }
 
+        pollbear_on_event(
+            panel,
+            { event, surveyId, index, _ in
+                let id = surveyId.map { String(cString: $0) } ?? "?"
+                fputs("pollbear: \(id) event \(event) index \(index)\n", stderr)
+            },
+            nil
+        )
+
         // The C interface takes an array of C strings and copies them.
         let labels: [String] = ["Bad", "Fine", "Good"]
         let options: [UnsafeMutablePointer<CChar>?] = labels.map { strdup($0) }
@@ -32,11 +41,10 @@ final class Bear {
         pointers.withUnsafeBufferPointer { buffer in
             pollbear_show(
                 panel,
+                "export-quality",
                 "How was that export?",
                 buffer.baseAddress,
-                buffer.count,
-                { event, index, _ in fputs("pollbear: event \(event) index \(index)\n", stderr) },
-                nil
+                buffer.count
             )
         }
     }

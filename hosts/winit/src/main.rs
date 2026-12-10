@@ -3,7 +3,7 @@
 //! Run it normally to see and click the card, or with `POLLBEAR_SELFTEST=1`
 //! to run the scripted checks and exit.
 
-use pollbear::{Card, PollBear};
+use pollbear::{PollBear, Survey};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -33,10 +33,12 @@ impl ApplicationHandler for App {
         if PollBear::selftest_requested() {
             bear.run_selftest("winit");
         } else {
-            bear.show(
-                Card::new("How was that export?", ["Bad", "Fine", "Good"]),
-                |event| println!("pollbear: {event:?}"),
-            );
+            bear.on_event(|event| println!("pollbear: {event:?}"));
+            bear.show(Survey::choice(
+                "export-quality",
+                "How was that export?",
+                ["Bad", "Fine", "Good"],
+            ));
         }
 
         self.bear = Some(bear);
