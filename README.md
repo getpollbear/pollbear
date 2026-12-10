@@ -379,4 +379,5 @@ can take the keyboard only while that box is up, and only by a click into it.
 | `crates/pollbear-ffi` | C interface (`include/pollbear.h`) for Swift, C++ and others |
 | `swift/` | The Swift package (`PollBearKit`) and the scripts that build its library |
 | `hosts/` | One small app per toolkit, each showing the same card |
+| `tools/screen-reader-probe` | Reads the card the way a screen reader on Windows does, for CI |
 | `supabase/setup.sql` | The table the rows go to, for your own Supabase project |

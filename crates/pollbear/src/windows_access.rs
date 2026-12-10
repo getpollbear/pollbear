@@ -55,7 +55,26 @@ pub(super) struct Ghost {
     /// What pressing it does. `None` for words that are only read.
     pub(super) hit: Option<Hit>,
     /// The control's own window procedure, which ours stands in front of.
+    /// Zero if ours was left out (see `ghost_parts`).
     before: isize,
+}
+
+/// Whether a ghost is cut down to no visible area, and whether PollBear's
+/// procedure goes in front of its own. Both, always, except in a build made
+/// for the scripted checks, where `POLLBEAR_GHOSTS` can leave either out.
+/// That is for finding out what a screen reader makes of each part: a ghost
+/// that is not cut draws itself over the card, and one without the
+/// procedure in front can be clicked.
+fn ghost_parts() -> (bool, bool) {
+    if cfg!(feature = "selftest") {
+        match std::env::var("POLLBEAR_GHOSTS").as_deref() {
+            Ok("bare") => return (false, false),
+            Ok("cut") => return (true, false),
+            Ok("fronted") => return (false, true),
+            _ => {}
+        }
+    }
+    (true, true)
 }
 
 impl Inner {
@@ -80,6 +99,7 @@ impl Inner {
         };
         let scale = self.scale();
         let px = |v: f64| (v * scale).round() as i32;
+        let (cut, fronted) = ghost_parts();
         // SAFETY: Win32 calls on the card's window and on controls made
         // here; results are checked where they matter.
         unsafe {
@@ -115,9 +135,11 @@ impl Inner {
                 // whatever the control itself decides to do. It is still
                 // there, with its place and size, for a screen reader.
                 // Windows owns the region once it has taken it.
-                let nothing = CreateRectRgn(0, 0, 0, 0);
-                if SetWindowRgn(ghost, nothing, 0) == 0 && !nothing.is_null() {
-                    DeleteObject(nothing);
+                if cut {
+                    let nothing = CreateRectRgn(0, 0, 0, 0);
+                    if SetWindowRgn(ghost, nothing, 0) == 0 && !nothing.is_null() {
+                        DeleteObject(nothing);
+                    }
                 }
                 // Reading order is the order they sit in, front to back, so
                 // each new one goes behind the ones before it.
@@ -132,9 +154,12 @@ impl Inner {
                 );
                 // Our procedure goes in front of the control's own. It
                 // finds this panel through the control's user data.
-                SetWindowLongPtrW(ghost, GWLP_USERDATA, std::ptr::from_ref(self) as isize);
-                let before =
-                    SetWindowLongPtrW(ghost, GWLP_WNDPROC, ghost_proc as *const () as isize);
+                let before = if fronted {
+                    SetWindowLongPtrW(ghost, GWLP_USERDATA, std::ptr::from_ref(self) as isize);
+                    SetWindowLongPtrW(ghost, GWLP_WNDPROC, ghost_proc as *const () as isize)
+                } else {
+                    0
+                };
                 self.ghosts.borrow_mut().push(Ghost {
                     hwnd: ghost,
                     hit,
@@ -181,8 +206,10 @@ impl Inner {
             unsafe {
                 // The control's own procedure goes back first, so that
                 // nothing it is sent from here on comes near this panel.
-                SetWindowLongPtrW(ghost.hwnd, GWLP_WNDPROC, ghost.before);
-                SetWindowLongPtrW(ghost.hwnd, GWLP_USERDATA, 0);
+                if ghost.before != 0 {
+                    SetWindowLongPtrW(ghost.hwnd, GWLP_WNDPROC, ghost.before);
+                    SetWindowLongPtrW(ghost.hwnd, GWLP_USERDATA, 0);
+                }
                 DestroyWindow(ghost.hwnd);
             }
         }

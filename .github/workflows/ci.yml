@@ -47,7 +47,7 @@ jobs:
       # produces directly: `cargo run -p <one host>` would resolve features
       # for that host alone and rebuild most of its dependencies.
       - name: Build
-        run: cargo build --locked -p pollbear-ffi -p host-winit -p host-egui -p host-iced -p host-tauri
+        run: cargo build --locked -p pollbear-ffi -p host-winit -p host-egui -p host-iced -p host-tauri -p screen-reader-probe
 
       # Each self-test also saves pictures of the card as it goes (the score,
       # the stacked list, the follow-up before and after typing), which are
@@ -122,128 +122,14 @@ jobs:
       # The card as a screen reader finds it, through the two interfaces
       # Windows has for that: UI Automation, which Narrator uses, and the
       # older one, which NVDA and JAWS use for controls like these. The
-      # question, its answers and the close button must be there by name and
-      # kind; pressing an answer through UI Automation must bring up the
-      # follow-up, with its text box named after its question; and pressing
-      # Skip through the older interface must bring up the thank-you.
+      # probe starts the winit host itself, prints all it is told, and fails
+      # if the question, an answer or a button is missing or cannot be
+      # pressed. See tools/screen-reader-probe.
       - name: What a screen reader finds
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         timeout-minutes: 3
-        shell: powershell
-        run: |
-          Add-Type -AssemblyName UIAutomationClient
-          Add-Type -AssemblyName UIAutomationTypes
-          Add-Type -Namespace Probe -Name Oleacc -MemberDefinition @'
-          [DllImport("oleacc.dll")]
-          public static extern int AccessibleObjectFromWindow(IntPtr window, uint objectId, ref Guid interfaceId, [MarshalAs(UnmanagedType.IDispatch)] out object accessible);
-          '@
-          $automation = [System.Windows.Automation.AutomationElement]
-          $scope = [System.Windows.Automation.TreeScope]
-          $process = Start-Process -FilePath "target\debug\host-winit.exe" -PassThru -NoNewWindow
-          Start-Sleep -Seconds 6
-          $problems = @()
-
-          # The card is a window of the host's own process. Depending on the
-          # version of Windows it is listed beside the host or inside it.
-          $mine = New-Object System.Windows.Automation.PropertyCondition($automation::ProcessIdProperty, $process.Id)
-          $card = $automation::RootElement.FindAll($scope::Descendants, $mine) |
-            Where-Object { $_.Current.ClassName -like 'PollBearCard-*' } | Select-Object -First 1
-          if (-not $card) {
-            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-            Write-Host "the card was not found among the host's windows"
-            exit 1
-          }
-
-          function Inside($element) {
-            $element.FindAll($scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-          }
-          # Each thing in the card as "Kind: Name", with the rest of what
-          # UI Automation says of it printed beside it.
-          function Describe($element) {
-            foreach ($found in (Inside $element)) {
-              $now = $found.Current
-              $kind = $now.ControlType.ProgrammaticName -replace '^ControlType\.', ''
-              $line = "{0}: {1}" -f $kind, $now.Name
-              Write-Host ("  {0}   [class {1}, off screen {2}, at {3}]" -f $line, $now.ClassName, $now.IsOffscreen, $now.BoundingRectangle)
-              $line
-            }
-          }
-          function Expect($found, $wanted, $when) {
-            foreach ($want in $wanted) {
-              if ($found -notcontains $want) { $script:problems += "$when, missing: $want" }
-            }
-          }
-          function Named($name) {
-            $condition = New-Object System.Windows.Automation.PropertyCondition($automation::NameProperty, $name)
-            $card.FindFirst($scope::Descendants, $condition)
-          }
-          # What the older interface says of a control.
-          function Older($element) {
-            $accessible = $null
-            $dispatch = [Guid]'00020400-0000-0000-C000-000000000046'
-            $window = [IntPtr]$element.Current.NativeWindowHandle
-            $result = [Probe.Oleacc]::AccessibleObjectFromWindow($window, [uint32]4294967292, [ref]$dispatch, [ref]$accessible)
-            if ($result -ne 0) { throw "AccessibleObjectFromWindow gave $result" }
-            $accessible
-          }
-
-          Write-Host ("the card is called: " + $card.Current.Name)
-          $question = @(Describe $card)
-          if ($card.Current.Name -ne 'Survey: How was that export?') { $problems += "the card is called '$($card.Current.Name)'" }
-          Expect $question @('Text: How was that export?', 'Button: Bad', 'Button: Fine', 'Button: Good', 'Button: Close') 'with the question up'
-
-          # Press an answer through UI Automation.
-          $bad = Named 'Bad'
-          $pattern = $null
-          if ($bad -and $bad.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
-            try {
-              $pattern.Invoke()
-            } catch {
-              $problems += "pressing Bad through UI Automation failed: $_"
-            }
-            Start-Sleep -Seconds 2
-            Write-Host ("after pressing Bad, the card is called: " + $card.Current.Name)
-            $follow = @(Describe $card)
-            Expect $follow @('Text: What went wrong?', 'Edit: What went wrong?', 'Button: Skip', 'Button: Send', 'Button: Close') 'with the follow-up up'
-          } else {
-            $problems += 'UI Automation cannot press the button called Bad'
-          }
-
-          # The same card through the older interface: what kind each thing
-          # is (41 is text, 42 a text box, 43 a button), and a press.
-          $skip = Named 'Skip'
-          if ($skip) {
-            try {
-              foreach ($check in @(@('What went wrong?', 'Text', 41), @('What went wrong?', 'Edit', 42), @('Skip', 'Button', 43), @('Send', 'Button', 43))) {
-                $thing = Inside $card | Where-Object { $_.Current.Name -eq $check[0] -and $_.Current.ControlType.ProgrammaticName -eq ('ControlType.' + $check[1]) } | Select-Object -First 1
-                if (-not $thing) { continue }
-                $older = Older $thing
-                $role = $older.accRole(0)
-                $name = $older.accName(0)
-                Write-Host ("  older interface: role {0}, name '{1}', action '{2}'" -f $role, $name, $older.accDefaultAction(0))
-                if ($role -ne $check[2]) { $problems += "the older interface gives '$($check[0])' role $role, not $($check[2])" }
-                if ($name -ne $check[0]) { $problems += "the older interface calls '$($check[0])' '$name'" }
-              }
-              (Older $skip).accDoDefaultAction(0)
-              # The thank-you is only up for a little over a second.
-              Start-Sleep -Milliseconds 400
-              Write-Host ("after pressing Skip, the card is called: " + $card.Current.Name)
-              $thanks = @(Describe $card)
-              Expect $thanks @('Text: Thanks') 'after Skip was pressed through the older interface'
-            } catch {
-              # A fault in this script's own plumbing is not a fault in the card.
-              Write-Host "NOTE: the older interface could not be driven from here: $_"
-            }
-          } elseif ($problems.Count -eq 0) {
-            $problems += 'there is no button called Skip'
-          }
-
-          Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-          if ($problems.Count -gt 0) {
-            $problems | ForEach-Object { Write-Host "PROBLEM: $_" }
-            exit 1
-          }
-          Write-Host 'a screen reader finds everything and can press it'
+        shell: bash
+        run: ./target/debug/screen-reader-probe target/debug/host-winit.exe
 
       - name: Upload the pictures
         if: ${{ !cancelled() && runner.os == 'Windows' }}
