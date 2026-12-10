@@ -59,9 +59,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE, ES_AUTOHSCROLL,
-    EVENT_OBJECT_LOCATIONCHANGE, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, GetAncestor, GetClientRect,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    BN_CLICKED, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE,
+    ES_AUTOHSCROLL, EVENT_OBJECT_LOCATIONCHANGE, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, GetAncestor,
+    GetClientRect, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, HTTRANSPARENT, HideCaret, IDC_ARROW, IsChild, IsWindow, KillTimer,
     LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE, OBJID_WINDOW, PostMessageW, RegisterClassW, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
@@ -1190,16 +1190,22 @@ unsafe extern "system" fn wndproc(
                 // the part that did, which would leave the grey words of an
                 // empty box half painted over, or not put them back.
                 let edit = inner.edit.get();
-                if !edit.is_null()
-                    && lparam as HWND == edit
-                    && ((wparam >> 16) & 0xFFFF) as u32 == EN_CHANGE
-                {
+                let code = ((wparam >> 16) & 0xFFFF) as u32;
+                if !edit.is_null() && lparam as HWND == edit && code == EN_CHANGE {
                     // SAFETY: Win32 calls on our own control.
                     unsafe {
                         if GetWindowTextLengthW(edit) == 0 || inner.placeholder_drawn.get() {
                             InvalidateRect(edit, null(), 1);
                         }
                     }
+                } else if code == BN_CLICKED
+                    && let Some(hit) = inner.ghost_hit(lparam as HWND)
+                {
+                    // One of the ways a screen reader presses a button: by
+                    // telling the button's parent that it was clicked.
+                    inner.soon(move |controller| {
+                        controller.press(hit);
+                    });
                 }
                 Some(0)
             }

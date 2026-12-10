@@ -4,10 +4,15 @@
 //! nothing in it. For each thing the controller lists, this puts a control of
 //! the system's own on the card, exactly where the thing is drawn: a static
 //! text for words to be read, a button for something to press. They are
-//! ghosts. They draw nothing and let the pointer through, so the card looks
-//! and clicks as it does without them. What they bring is what Windows gives
+//! ghosts: each is cut down to no visible area at all, so it can draw
+//! nothing and the pointer goes straight through it, and the card looks and
+//! clicks as it does without them. What they bring is what Windows gives
 //! every control of its own: a name, a kind, a place on screen, and an action
 //! that a screen reader can carry out.
+//!
+//! They have to be ordinary controls. One that is marked as drawn by its
+//! owner is reported to a screen reader as a nameless kind of pane, because
+//! Windows cannot tell what an owner-drawn control is meant to be.
 //!
 //! The card still does not take the keyboard by itself. If a screen reader
 //! puts the keyboard on a ghost, the ghost keeps it: Return and Space press,
@@ -18,7 +23,9 @@ use std::mem::zeroed;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, CreateRectRgn, DeleteObject, EndPaint, PAINTSTRUCT, SetWindowRgn,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Accessibility::NotifyWinEvent;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -26,11 +33,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BM_CLICK, BS_OWNERDRAW, CHILDID_SELF, CallWindowProcW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, EVENT_SYSTEM_ALERT, GWLP_USERDATA, GWLP_WNDPROC, HTTRANSPARENT, HWND_BOTTOM,
-    OBJID_CLIENT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WNDPROC, WS_CHILD, WS_VISIBLE,
+    BM_CLICK, CHILDID_SELF, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    EVENT_SYSTEM_ALERT, GWLP_USERDATA, GWLP_WNDPROC, HTTRANSPARENT, HWND_BOTTOM, OBJID_CLIENT,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WNDPROC, WS_CHILD, WS_VISIBLE,
 };
 
 use super::{Inner, panel_for, wide};
@@ -39,9 +46,7 @@ use crate::guard::guard;
 use crate::layout::Hit;
 
 // From winuser.h, filed in the bindings under a feature that is not worth
-// enabling for two numbers. A static that asks its parent to draw it, which
-// the card never does, and one that takes "&" as it is written.
-const SS_OWNERDRAW: u32 = 0x000D;
+// enabling for one number: a static that takes "&" as it is written.
 const SS_NOPREFIX: u32 = 0x0080;
 
 /// A control put on the card for a screen reader to find.
@@ -80,20 +85,14 @@ impl Inner {
         unsafe {
             SetWindowTextW(hwnd, wide(&name).as_ptr());
             for item in &items {
+                // Plain text and a plain push button, which is what a
+                // screen reader is told they are.
                 let (class, style, text, hit) = match item.kind {
-                    ItemKind::Text => (
-                        "STATIC",
-                        SS_OWNERDRAW | SS_NOPREFIX,
-                        item.label.clone(),
-                        None,
-                    ),
+                    ItemKind::Text => ("STATIC", SS_NOPREFIX, item.label.clone(), None),
                     // A button reads "&" as the mark of a shortcut key.
-                    ItemKind::Button(hit) => (
-                        "BUTTON",
-                        BS_OWNERDRAW as u32,
-                        item.label.replace('&', "&&"),
-                        Some(hit),
-                    ),
+                    ItemKind::Button(hit) => {
+                        ("BUTTON", 0, item.label.replace('&', "&&"), Some(hit))
+                    }
                 };
                 let ghost = CreateWindowExW(
                     0,
@@ -111,6 +110,14 @@ impl Inner {
                 );
                 if ghost.is_null() {
                     continue;
+                }
+                // No visible area: nothing of it can be drawn or clicked,
+                // whatever the control itself decides to do. It is still
+                // there, with its place and size, for a screen reader.
+                // Windows owns the region once it has taken it.
+                let nothing = CreateRectRgn(0, 0, 0, 0);
+                if SetWindowRgn(ghost, nothing, 0) == 0 && !nothing.is_null() {
+                    DeleteObject(nothing);
                 }
                 // Reading order is the order they sit in, front to back, so
                 // each new one goes behind the ones before it.
@@ -153,6 +160,16 @@ impl Inner {
                 );
             }
         }
+    }
+
+    /// What pressing `control` does, if it is one of the card's ghosts and
+    /// a button.
+    pub(super) fn ghost_hit(&self, control: HWND) -> Option<Hit> {
+        self.ghosts
+            .borrow()
+            .iter()
+            .find(|ghost| ghost.hwnd == control)
+            .and_then(|ghost| ghost.hit)
     }
 
     /// Take the ghosts away. If one of them had the keyboard, Windows hands
@@ -245,9 +262,10 @@ unsafe extern "system" fn ghost_proc(
 
     // A panic must never unwind into the host's message loop.
     let handled = guard(None, || match (message, hit) {
-        // A ghost is not there to the pointer: the card under it is.
+        // A ghost has no visible area, so neither the pointer nor a request
+        // to paint should ever reach it. If one does, the pointer belongs
+        // to the card under it, and nothing is drawn.
         (WM_NCHITTEST, _) => Some(HTTRANSPARENT as LRESULT),
-        // Nor to the eye. The request to paint is taken and nothing drawn.
         (WM_PAINT, _) => {
             // SAFETY: the standard BeginPaint/EndPaint pairing.
             unsafe {
