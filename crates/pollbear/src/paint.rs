@@ -4,8 +4,8 @@
 //! Each platform supplies a [`Painter`] that carries them out with its own
 //! graphics API, so the look is decided here and nowhere else.
 
-use crate::layout::{self, Hit, Layout, Phase, Rect};
-use crate::survey::Question;
+use crate::layout::{self, Hit, Layout, Rect};
+use crate::survey::{FollowUp, Question, QuestionKind};
 use crate::theme::{Rgba, Theme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +14,8 @@ pub(crate) enum FontRole {
     Question,
     /// Button labels.
     Label,
+    /// The words under the ends of a score.
+    Small,
 }
 
 impl FontRole {
@@ -22,6 +24,7 @@ impl FontRole {
         match self {
             FontRole::Question => layout::QUESTION_FONT,
             FontRole::Label => layout::LABEL_FONT,
+            FontRole::Small => layout::SMALL_FONT,
         }
     }
 
@@ -34,6 +37,7 @@ impl FontRole {
 pub(crate) enum Align {
     Left,
     Center,
+    Right,
 }
 
 /// The drawing calls a platform has to provide. Coordinates are layout units
@@ -50,12 +54,24 @@ pub(crate) trait Painter {
     fn text_line(&mut self, text: &str, rect: Rect, font: FontRole, color: Rgba, align: Align);
 }
 
+/// What the card is showing.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Content<'a> {
+    /// No survey yet: just the card.
+    Nothing,
+    Question(&'a Question),
+    FollowUp(&'a FollowUp),
+    Thanks,
+}
+
 /// Everything `paint` needs to know about the card right now.
 pub(crate) struct Scene<'a> {
-    pub question: Option<&'a Question>,
+    pub content: Content<'a>,
     pub layout: &'a Layout,
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
+    /// The text box has the keyboard.
+    pub typing: bool,
 }
 
 pub(crate) fn paint(scene: &Scene<'_>, theme: &Theme, painter: &mut dyn Painter) {
@@ -67,17 +83,36 @@ pub(crate) fn paint(scene: &Scene<'_>, theme: &Theme, painter: &mut dyn Painter)
         theme.background,
         theme.border,
     );
-    let Some(question) = scene.question else {
-        return;
-    };
-
-    if layout.phase == Phase::Thanks {
-        paint_thanks(layout.thanks, theme, painter);
-        return;
+    match scene.content {
+        Content::Nothing => {}
+        Content::Thanks => paint_thanks(layout.thanks, theme, painter),
+        Content::Question(question) => {
+            paint_header(&question.text, scene, theme, painter);
+            paint_answers(question, scene, theme, painter);
+        }
+        Content::FollowUp(follow_up) => {
+            paint_header(&follow_up.text, scene, theme, painter);
+            paint_text_box(scene, theme, painter);
+        }
     }
+}
 
+/// The fill of a button, given what the pointer is doing to it.
+fn wash(scene: &Scene<'_>, hit: Hit, theme: &Theme, at_rest: Option<Rgba>) -> Option<Rgba> {
+    if scene.pressed == Some(hit) {
+        Some(theme.button_pressed)
+    } else if scene.hover == Some(hit) {
+        Some(theme.button_hover)
+    } else {
+        at_rest
+    }
+}
+
+/// The text at the top of the card, and the close button beside it.
+fn paint_header(text: &str, scene: &Scene<'_>, theme: &Theme, painter: &mut dyn Painter) {
+    let layout = scene.layout;
     painter.text(
-        &question.text,
+        text,
         layout.question,
         FontRole::Question,
         theme.text,
@@ -86,10 +121,8 @@ pub(crate) fn paint(scene: &Scene<'_>, theme: &Theme, painter: &mut dyn Painter)
 
     // Close button: a wash under the pointer and a small cross.
     let close = layout.close;
-    if scene.pressed == Some(Hit::Close) {
-        painter.fill_round_rect(close, 5.0, theme.button_pressed);
-    } else if scene.hover == Some(Hit::Close) {
-        painter.fill_round_rect(close, 5.0, theme.button_hover);
+    if let Some(fill) = wash(scene, Hit::Close, theme, None) {
+        painter.fill_round_rect(close, 5.0, fill);
     }
     const ARM: f64 = 3.5;
     let (cx, cy) = close.center();
@@ -103,21 +136,101 @@ pub(crate) fn paint(scene: &Scene<'_>, theme: &Theme, painter: &mut dyn Painter)
         1.4,
         theme.muted,
     );
+}
 
+/// The things to click: a row of answers, a stack of them, or a score.
+fn paint_answers(question: &Question, scene: &Scene<'_>, theme: &Theme, painter: &mut dyn Painter) {
+    let layout = scene.layout;
+    let labels = question.button_labels();
     for (index, rect) in layout.options.iter().enumerate() {
-        let hit = Some(Hit::Option(index));
-        let fill = if scene.pressed == hit {
-            theme.button_pressed
-        } else if scene.hover == hit {
-            theme.button_hover
-        } else {
-            theme.button
+        if let Some(fill) = wash(scene, Hit::Option(index), theme, Some(theme.button)) {
+            painter.fill_round_rect(*rect, layout::BUTTON_RADIUS, fill);
+        }
+        let Some(label) = labels.get(index) else {
+            continue;
         };
-        painter.fill_round_rect(*rect, layout::BUTTON_RADIUS, fill);
-        if let Some(label) = question.options().get(index) {
+        if layout.stacked {
+            let inset = Rect {
+                x: rect.x + layout::LABEL_INSET,
+                w: (rect.w - 2.0 * layout::LABEL_INSET).max(0.0),
+                ..*rect
+            };
+            painter.text_line(label, inset, FontRole::Label, theme.text, Align::Left);
+        } else {
             painter.text_line(label, *rect, FontRole::Label, theme.text, Align::Center);
         }
     }
+
+    if let QuestionKind::Score {
+        low_label,
+        high_label,
+        ..
+    } = &question.kind
+    {
+        if let Some(low) = low_label {
+            painter.text_line(
+                low,
+                layout.low_label,
+                FontRole::Small,
+                theme.muted,
+                Align::Left,
+            );
+        }
+        if let Some(high) = high_label {
+            painter.text_line(
+                high,
+                layout.high_label,
+                FontRole::Small,
+                theme.muted,
+                Align::Right,
+            );
+        }
+    }
+}
+
+/// The follow-up's text box, with Skip and Send under it. The platform's own
+/// text field sits on top of the box and draws what is typed.
+fn paint_text_box(scene: &Scene<'_>, theme: &Theme, painter: &mut dyn Painter) {
+    let layout = scene.layout;
+    // An edge and an inside, as one shape over another. Both are flattened
+    // onto the card first, so that the inside hides the edge colour under it.
+    let edge = if scene.typing {
+        theme.accent
+    } else {
+        theme.field_border
+    };
+    painter.fill_round_rect(
+        layout.text_box,
+        layout::BUTTON_RADIUS,
+        edge.over(theme.background),
+    );
+    painter.fill_round_rect(
+        layout.text_box.inset(1.0),
+        layout::BUTTON_RADIUS - 1.0,
+        theme.field.over(theme.background),
+    );
+
+    // Skip is quiet until the pointer is on it; Send is a button.
+    if let Some(fill) = wash(scene, Hit::Skip, theme, None) {
+        painter.fill_round_rect(layout.skip, layout::BUTTON_RADIUS, fill);
+    }
+    painter.text_line(
+        "Skip",
+        layout.skip,
+        FontRole::Label,
+        theme.muted,
+        Align::Center,
+    );
+    if let Some(fill) = wash(scene, Hit::Send, theme, Some(theme.button)) {
+        painter.fill_round_rect(layout.send, layout::BUTTON_RADIUS, fill);
+    }
+    painter.text_line(
+        "Send",
+        layout.send,
+        FontRole::Label,
+        theme.text,
+        Align::Center,
+    );
 }
 
 fn paint_thanks(rect: Rect, theme: &Theme, painter: &mut dyn Painter) {
@@ -143,6 +256,7 @@ fn paint_thanks(rect: Rect, theme: &Theme, painter: &mut dyn Painter) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::Phase;
     use crate::survey::Survey;
 
     /// Records what was asked for, so tests can check the card's look
@@ -185,14 +299,31 @@ mod tests {
 
     fn painted(phase: Phase, hover: Option<Hit>, pressed: Option<Hit>) -> Recorder {
         let survey = survey();
-        let layout = layout::compute(&survey.question, phase, &|_, _| 16.0);
+        let (content, layout) = match phase {
+            Phase::Thanks => (Content::Thanks, layout::thanks()),
+            _ => (
+                Content::Question(&survey.question),
+                layout::question(&survey.question, &|_, _, _| 16.0),
+            ),
+        };
+        draw(content, &layout, hover, pressed, false)
+    }
+
+    fn draw(
+        content: Content<'_>,
+        layout: &Layout,
+        hover: Option<Hit>,
+        pressed: Option<Hit>,
+        typing: bool,
+    ) -> Recorder {
         let mut recorder = Recorder::default();
         paint(
             &Scene {
-                question: Some(&survey.question),
-                layout: &layout,
+                content,
+                layout,
                 hover,
                 pressed,
+                typing,
             },
             &Theme::light(),
             &mut recorder,
@@ -257,14 +388,83 @@ mod tests {
         let mut recorder = Recorder::default();
         paint(
             &Scene {
-                question: None,
+                content: Content::Nothing,
                 layout: &layout,
                 hover: None,
                 pressed: None,
+                typing: false,
             },
             &Theme::dark(),
             &mut recorder,
         );
         assert_eq!(recorder.calls, ["card 0x0"]);
+    }
+
+    #[test]
+    fn a_score_draws_every_number_and_the_words_for_its_ends() {
+        let survey = Survey::score("s", "How likely?", 0, 10).labels("Not likely", "Very likely");
+        let layout = layout::question(&survey.question, &|_, _, _| 16.0);
+        let recorder = draw(
+            Content::Question(&survey.question),
+            &layout,
+            None,
+            None,
+            false,
+        );
+        let numbers: Vec<&String> = recorder
+            .calls
+            .iter()
+            .filter(|call| call.starts_with("line-text ") && call.len() <= 12)
+            .collect();
+        assert_eq!(numbers.len(), 11);
+        assert_eq!(numbers[0], "line-text 0");
+        assert_eq!(numbers[10], "line-text 10");
+        assert!(recorder.calls.contains(&"line-text Not likely".to_owned()));
+        assert_eq!(
+            recorder.calls.last().map(String::as_str),
+            Some("line-text Very likely")
+        );
+        assert_eq!(recorder.fills.len(), 11);
+    }
+
+    #[test]
+    fn a_follow_up_draws_its_question_a_box_and_two_buttons() {
+        let follow_up = FollowUp::text("What went wrong?");
+        let layout = layout::follow_up(&follow_up, &|_, _, _| 16.0);
+        let theme = Theme::light();
+
+        let at_rest = draw(Content::FollowUp(&follow_up), &layout, None, None, false);
+        assert_eq!(
+            at_rest.calls,
+            [
+                "card 300x116",
+                "text What went wrong?",
+                "line 2",
+                "line 2",
+                "fill",
+                "fill",
+                "line-text Skip",
+                "fill",
+                "line-text Send",
+            ]
+        );
+        // The box: an edge, then its inside. Then Send; Skip has no fill.
+        assert_eq!(at_rest.fills[0], theme.field_border.over(theme.background));
+        assert_eq!(at_rest.fills[2], theme.button);
+
+        // With the keyboard, the edge of the box takes the accent colour.
+        let typing = draw(Content::FollowUp(&follow_up), &layout, None, None, true);
+        assert_eq!(typing.fills[0], theme.accent);
+
+        // Skip gets a wash only under the pointer.
+        let over_skip = draw(
+            Content::FollowUp(&follow_up),
+            &layout,
+            Some(Hit::Skip),
+            None,
+            false,
+        );
+        assert_eq!(over_skip.fills.len(), 4);
+        assert_eq!(over_skip.fills[2], theme.button_hover);
     }
 }

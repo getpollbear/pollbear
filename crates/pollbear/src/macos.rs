@@ -5,6 +5,10 @@
 //! Its single view paints what the controller tells it to and reports the
 //! pointer back. Nothing here uses the host's UI toolkit, and nothing here
 //! decides how the card behaves: that is `controller.rs`.
+//!
+//! The panel never takes the keyboard, with one exception: a follow-up puts
+//! an `NSTextField` on the card, and clicking into that field makes the
+//! panel the key window until the follow-up is sent, skipped or closed.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -13,19 +17,20 @@ use std::rc::{Rc, Weak as RcWeak};
 
 use block2::RcBlock;
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBackingStoreType,
-    NSBezierPath, NSColor, NSEvent, NSFont, NSFontAttributeName, NSFontWeightMedium,
-    NSFontWeightRegular, NSForegroundColorAttributeName, NSLineBreakMode, NSLineCapStyle,
-    NSLineJoinStyle, NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName, NSResponder,
-    NSStringDrawing, NSStringDrawingOptions, NSStringNSExtendedStringDrawing, NSTextAlignment,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowAnimationBehavior,
-    NSWindowCollectionBehavior, NSWindowDidEndLiveResizeNotification,
+    NSBezierPath, NSColor, NSEvent, NSFocusRingType, NSFont, NSFontAttributeName,
+    NSFontWeightMedium, NSFontWeightRegular, NSForegroundColorAttributeName, NSLineBreakMode,
+    NSLineCapStyle, NSLineJoinStyle, NSMutableParagraphStyle, NSPanel,
+    NSParagraphStyleAttributeName, NSResponder, NSStringDrawing, NSStringDrawingOptions,
+    NSStringNSExtendedStringDrawing, NSTextAlignment, NSTextField, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
+    NSWindowDidBecomeKeyNotification, NSWindowDidEndLiveResizeNotification,
     NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
-    NSWindowDidResizeNotification, NSWindowOrderingMode, NSWindowStyleMask,
-    NSWindowWillCloseNotification,
+    NSWindowDidResignKeyNotification, NSWindowDidResizeNotification, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWindowWillCloseNotification,
 };
 use objc2_foundation::{
     NSArray, NSAttributedStringKey, NSDictionary, NSNotification, NSNotificationCenter,
@@ -64,8 +69,10 @@ struct Inner {
     #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     mtm: MainThreadMarker,
     host: Weak<NSWindow>,
-    panel: Retained<NSPanel>,
+    panel: Retained<CardPanel>,
     view: Retained<CardView>,
+    /// The follow-up's text box, while one is up.
+    text_field: RefCell<Option<Retained<NSTextField>>>,
     link: Rc<Link>,
     observers: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
     /// The card's current size in points, for re-pinning after a host resize.
@@ -89,13 +96,7 @@ impl Panel {
 
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(layout::WIDTH, 80.0));
         let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
-        let panel: Retained<NSPanel> = NSPanel::initWithContentRect_styleMask_backing_defer(
-            mtm.alloc(),
-            frame,
-            style,
-            NSBackingStoreType::Buffered,
-            false,
-        );
+        let panel = CardPanel::new(mtm, frame, style);
         // SAFETY: we keep the panel retained ourselves; AppKit must not
         // release it a second time when it closes.
         unsafe { panel.setReleasedWhenClosed(false) };
@@ -124,6 +125,7 @@ impl Panel {
             host: Weak::from_retained(&host),
             panel,
             view,
+            text_field: RefCell::new(None),
             link,
             observers: RefCell::new(Vec::new()),
             size: Cell::new((layout::WIDTH, 80.0)),
@@ -183,20 +185,98 @@ impl Surface for Panel {
     }
 
     fn after(&self, ms: u64, f: Box<dyn FnOnce()>) {
-        let slot = Cell::new(Some(f));
-        let block = RcBlock::new(move |_timer: NonNull<NSTimer>| {
-            if let Some(f) = slot.take() {
-                guard((), f);
-            }
-        });
-        // SAFETY: the block is 'static and runs on the main run loop, which is
-        // the only place this module is used. Common modes keep it firing
-        // during a live resize or while a menu is open.
-        unsafe {
-            let timer =
-                NSTimer::timerWithTimeInterval_repeats_block(ms as f64 / 1000.0, false, &block);
-            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+        run_after(ms, f);
+    }
+
+    fn show_text_box(&self, rect: Rect, placeholder: &str) {
+        let inner = &self.0;
+        // The field sits inside the box the card draws, with room for one
+        // line of the question's font.
+        const LINE: f64 = 18.0;
+        let frame = NSRect::new(
+            NSPoint::new(
+                rect.x + layout::TEXT_BOX_INSET,
+                rect.y + ((rect.h - LINE) / 2.0).floor(),
+            ),
+            NSSize::new((rect.w - 2.0 * layout::TEXT_BOX_INSET).max(0.0), LINE),
+        );
+        if let Some(field) = inner.text_field.borrow().as_ref() {
+            field.setFrame(frame);
+            return;
         }
+
+        let field = NSTextField::initWithFrame(inner.mtm.alloc(), frame);
+        // The card draws the box. The field is only the text in it.
+        field.setBordered(false);
+        field.setBezeled(false);
+        field.setDrawsBackground(false);
+        field.setFocusRingType(NSFocusRingType::None);
+        field.setEditable(true);
+        field.setSelectable(true);
+        field.setFont(Some(&NSFont::systemFontOfSize(layout::QUESTION_FONT)));
+        field.setPlaceholderString(Some(&NSString::from_str(placeholder)));
+        // One line, scrolling sideways when the text is longer than the box.
+        field.setUsesSingleLineMode(true);
+        field.setLineBreakMode(NSLineBreakMode::ByClipping);
+        if let Some(cell) = field.cell() {
+            cell.setWraps(false);
+            cell.setScrollable(true);
+        }
+        let view: &AnyObject = &inner.view;
+        // SAFETY: the view outlives the field, which it holds as a subview
+        // and which `hide_text_box` removes. The view implements the action
+        // and the one delegate method it is asked for.
+        unsafe {
+            field.setTarget(Some(view));
+            field.setAction(Some(sel!(pollbearSubmit:)));
+            let _: () = msg_send![&*field, setDelegate: view];
+        }
+        inner.view.addSubview(&field);
+        // From here on a click in the field may make the panel the key
+        // window. Clicks elsewhere on the card still do not.
+        inner.panel.ivars().accepts_key.set(true);
+        *inner.text_field.borrow_mut() = Some(field);
+    }
+
+    fn hide_text_box(&self) {
+        let inner = &self.0;
+        let Some(field) = inner.text_field.borrow_mut().take() else {
+            return;
+        };
+        let had_keyboard = inner.panel.isKeyWindow();
+        // End editing before the field goes.
+        inner.panel.makeFirstResponder(None);
+        field.removeFromSuperview();
+        inner.panel.ivars().accepts_key.set(false);
+        if had_keyboard && let Some(host) = inner.host.load() {
+            host.makeKeyWindow();
+        }
+    }
+
+    fn text_box_text(&self) -> String {
+        self.0
+            .text_field
+            .borrow()
+            .as_ref()
+            .map(|field| field.stringValue().to_string())
+            .unwrap_or_default()
+    }
+}
+
+/// Run `f` once on the main run loop after `ms` milliseconds.
+fn run_after(ms: u64, f: Box<dyn FnOnce()>) {
+    let slot = Cell::new(Some(f));
+    let block = RcBlock::new(move |_timer: NonNull<NSTimer>| {
+        if let Some(f) = slot.take() {
+            guard((), f);
+        }
+    });
+    // SAFETY: the block is 'static and runs on the main run loop, which is
+    // the only place this module is used. Common modes keep it firing
+    // during a live resize or while a menu is open.
+    unsafe {
+        let timer = NSTimer::timerWithTimeInterval_repeats_block(ms as f64 / 1000.0, false, &block);
+        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
     }
 }
 
@@ -249,6 +329,37 @@ impl Inner {
                 center.addObserverForName_object_queue_usingBlock(
                     Some(name),
                     Some(host_object),
+                    None,
+                    &block,
+                )
+            };
+            self.observers.borrow_mut().push(token);
+        }
+
+        // The panel is the key window exactly while its text box has the
+        // keyboard, so these two say when typing starts and stops.
+        let panel_object: &AnyObject = &self.panel;
+        // SAFETY: AppKit notification name constants.
+        let key_names: [(&NSNotificationName, bool); 2] = unsafe {
+            [
+                (NSWindowDidBecomeKeyNotification, true),
+                (NSWindowDidResignKeyNotification, false),
+            ]
+        };
+        for (name, typing) in key_names {
+            let link = self.link.clone();
+            let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
+                guard((), || {
+                    if let Some(controller) = link.controller() {
+                        controller.text_focus_changed(typing);
+                    }
+                });
+            });
+            // SAFETY: as above.
+            let token = unsafe {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(name),
+                    Some(panel_object),
                     None,
                     &block,
                 )
@@ -337,6 +448,54 @@ extern "C" fn run_boxed(context: *mut c_void) {
     // exactly once.
     let f = unsafe { Box::from_raw(context.cast::<Box<dyn FnOnce() + Send>>()) };
     guard((), *f);
+}
+
+struct PanelIvars {
+    /// Whether the panel may become the key window: only while a text box
+    /// is on the card.
+    accepts_key: Cell<bool>,
+}
+
+define_class!(
+    // SAFETY:
+    // - NSPanel allows subclassing, and the one override only answers a
+    //   question AppKit asks.
+    // - CardPanel does not implement Drop.
+    #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PollBearCardPanel"]
+    #[ivars = PanelIvars]
+    struct CardPanel;
+
+    impl CardPanel {
+        /// A borderless panel cannot take the keyboard unless it says it
+        /// can. This one says so only while there is something to type in,
+        /// and even then `becomesKeyOnlyIfNeeded` keeps it from taking the
+        /// keyboard for a click that is not in the text field.
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            self.ivars().accepts_key.get()
+        }
+    }
+);
+
+impl CardPanel {
+    fn new(mtm: MainThreadMarker, frame: NSRect, style: NSWindowStyleMask) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(PanelIvars {
+            accepts_key: Cell::new(false),
+        });
+        // SAFETY: NSPanel's designated initializer, with the argument types
+        // it declares.
+        unsafe {
+            msg_send![
+                super(this),
+                initWithContentRect: frame,
+                styleMask: style,
+                backing: NSBackingStoreType::Buffered,
+                defer: false,
+            ]
+        }
+    }
 }
 
 struct ViewIvars {
@@ -435,6 +594,24 @@ define_class!(
         fn appearance_changed(&self) {
             self.setNeedsDisplay(true);
         }
+
+        /// The text box's action: Return was pressed in it.
+        #[unsafe(method(pollbearSubmit:))]
+        fn submit(&self, _sender: Option<&AnyObject>) {
+            self.soon(|controller| controller.text_submitted());
+        }
+
+        /// The text box asks what to do with a key command. Escape skips
+        /// the follow-up; everything else is the field's own business.
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        fn do_command(&self, _control: &AnyObject, _text_view: &AnyObject, command: Sel) -> bool {
+            if command == sel!(cancelOperation:) {
+                self.soon(|controller| controller.text_cancelled());
+                true
+            } else {
+                false
+            }
+        }
     }
 );
 
@@ -454,6 +631,21 @@ impl CardView {
                 f(&controller, point.x, point.y);
             }
         });
+    }
+
+    /// Tell the controller on the next turn of the run loop. What it does
+    /// next takes the text field away, which must not happen while the
+    /// field is still in the middle of telling us.
+    fn soon(&self, f: impl FnOnce(&Rc<Controller>) + 'static) {
+        let link = self.ivars().link.clone();
+        run_after(
+            0,
+            Box::new(move || {
+                if let Some(controller) = link.controller() {
+                    f(&controller);
+                }
+            }),
+        );
     }
 
     fn is_dark(&self) -> bool {
@@ -548,6 +740,7 @@ fn text_attrs(font: FontRole, color: Rgba, align: Align) -> Retained<Attrs> {
     paragraph.setAlignment(match align {
         Align::Left => NSTextAlignment::Left,
         Align::Center => NSTextAlignment::Center,
+        Align::Right => NSTextAlignment::Right,
     });
     paragraph.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
 

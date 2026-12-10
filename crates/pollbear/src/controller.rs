@@ -16,14 +16,17 @@ use crate::clock::{now_ms, to_ms};
 use crate::guard::guard;
 use crate::layout::{self, Hit, Layout, Phase};
 use crate::memory::{self, FLUSH_AFTER, Memory, Notebook, Store};
-use crate::paint::{self, FontRole, Painter, Scene};
+use crate::paint::{self, Content, FontRole, Painter, Scene};
 use crate::platform::Panel;
 use crate::rules::{Limits, Moment, Rule, Skip};
-use crate::survey::{Answer, AnswerValue, Event, Sink, Survey};
+use crate::survey::{Answer, AnswerValue, Event, FollowUp, Sink, Survey};
 use crate::theme::Theme;
 
 /// How long the thank-you stays up before the card removes itself.
 const THANKS_MS: u64 = 1200;
+
+/// The most that is kept of what someone types into a follow-up.
+pub(crate) const MAX_TEXT: usize = 1000;
 
 /// A delayed card whose timer is this late is not coming: the timer was
 /// lost. Its wait then stops counting as a card on its way, so that one lost
@@ -55,6 +58,19 @@ pub(crate) trait Surface {
     fn redraw(&self);
     /// Run `f` once on the UI thread after `ms` milliseconds.
     fn after(&self, ms: u64, f: Box<dyn FnOnce()>);
+    /// Put a text box on the card at `rect`, showing `placeholder` until
+    /// something is typed. If the box is already up, move it and keep what
+    /// is in it. The box takes the keyboard only when the person clicks into
+    /// it, and tells the controller through `text_focus_changed`,
+    /// `text_submitted` and `text_cancelled`.
+    fn show_text_box(&self, _rect: layout::Rect, _placeholder: &str) {}
+    /// Take the text box away and forget what is in it. If it had the
+    /// keyboard, the host gets it back.
+    fn hide_text_box(&self) {}
+    /// What has been typed into the text box.
+    fn text_box_text(&self) -> String {
+        String::new()
+    }
 }
 
 struct State {
@@ -62,6 +78,8 @@ struct State {
     layout: Layout,
     hover: Option<Hit>,
     pressed: Option<Hit>,
+    /// The follow-up's text box has the keyboard.
+    typing: bool,
     sinks: Vec<Box<dyn Sink>>,
     /// Surveys that can be shown by id, or asked by their rule.
     catalog: Vec<Survey>,
@@ -110,6 +128,7 @@ impl<S: Surface + 'static> Controller<S> {
                 layout: Layout::default(),
                 hover: None,
                 pressed: None,
+                typing: false,
                 sinks: Vec::new(),
                 catalog: Vec::new(),
                 limits: Limits::default(),
@@ -165,8 +184,12 @@ impl<S: Surface + 'static> Controller<S> {
             let mut state = self.state.borrow_mut();
             state.hover = None;
             state.pressed = None;
+            state.typing = false;
             state.waiting = None;
         }
+        // Before the card goes, so that the keyboard is handed back to the
+        // host while the card can still give it up.
+        self.surface.hide_text_box();
         if self.flags.visible.swap(false, Ordering::SeqCst) {
             self.surface.dismiss();
         }
@@ -334,13 +357,48 @@ impl<S: Surface + 'static> Controller<S> {
 
     pub(crate) fn paint(&self, dark: bool, painter: &mut dyn Painter) {
         let state = self.state.borrow();
+        let content = match (&state.survey, state.layout.phase) {
+            (None, _) => Content::Nothing,
+            (Some(survey), Phase::Question) => Content::Question(&survey.question),
+            (Some(survey), Phase::FollowUp) => match &survey.follow_up {
+                Some(follow_up) => Content::FollowUp(follow_up),
+                None => Content::Thanks,
+            },
+            (Some(_), Phase::Thanks) => Content::Thanks,
+        };
         let scene = Scene {
-            question: state.survey.as_ref().map(|survey| &survey.question),
+            content,
             layout: &state.layout,
             hover: state.hover,
             pressed: state.pressed,
+            typing: state.typing,
         };
         paint::paint(&scene, &Theme::for_dark(dark), painter);
+    }
+
+    // --- Called by the platform's text box --------------------------------
+
+    /// The text box got the keyboard, or gave it up.
+    pub(crate) fn text_focus_changed(&self, focused: bool) {
+        let changed = {
+            let mut state = self.state.borrow_mut();
+            let changed = state.typing != focused;
+            state.typing = focused;
+            changed
+        };
+        if changed {
+            self.surface.redraw();
+        }
+    }
+
+    /// Return was pressed in the text box: the same as clicking Send.
+    pub(crate) fn text_submitted(self: &Rc<Self>) {
+        self.send_follow_up();
+    }
+
+    /// Escape was pressed in the text box: the same as clicking Skip.
+    pub(crate) fn text_cancelled(self: &Rc<Self>) {
+        self.skip_follow_up();
     }
 
     /// Text metrics changed (a different screen scale, for instance): lay
@@ -353,12 +411,17 @@ impl<S: Surface + 'static> Controller<S> {
             state
                 .survey
                 .as_ref()
-                .map(|survey| self.measure(survey, state.layout.phase))
+                .map(|survey| self.lay_out(survey, state.layout.phase))
         };
         if let Some(layout) = layout {
+            let text_box = (layout.phase == Phase::FollowUp).then_some(layout.text_box);
             self.state.borrow_mut().layout = layout;
             if self.flags.visible.load(Ordering::SeqCst) {
                 self.present();
+                // The box moves with the card and keeps what is in it.
+                if let Some(text_box) = text_box {
+                    self.surface.show_text_box(text_box, "");
+                }
             }
         }
     }
@@ -372,6 +435,13 @@ impl<S: Surface + 'static> Controller<S> {
     #[cfg(any(test, feature = "selftest"))]
     pub(crate) fn rect_of(&self, hit: Hit) -> Option<layout::Rect> {
         self.state.borrow().layout.rect_of(hit)
+    }
+
+    /// Where the follow-up's text box is, while a follow-up is up.
+    #[cfg(feature = "selftest")]
+    pub(crate) fn text_box_rect(&self) -> Option<layout::Rect> {
+        let state = self.state.borrow();
+        (state.layout.phase == Phase::FollowUp).then_some(state.layout.text_box)
     }
 
     // --- Internals ------------------------------------------------------
@@ -475,7 +545,9 @@ impl<S: Surface + 'static> Controller<S> {
         }
 
         self.generation.set(self.generation.get() + 1);
-        let layout = self.measure(&survey, Phase::Question);
+        // A card that replaces a follow-up takes its text box away.
+        self.surface.hide_text_box();
+        let layout = self.lay_out(&survey, Phase::Question);
         let survey_id = survey.id.clone();
         {
             let mut state = self.state.borrow_mut();
@@ -483,6 +555,7 @@ impl<S: Surface + 'static> Controller<S> {
             state.layout = layout;
             state.hover = None;
             state.pressed = None;
+            state.typing = false;
             state.waiting = None;
         }
         self.present();
@@ -503,11 +576,16 @@ impl<S: Surface + 'static> Controller<S> {
         );
     }
 
-    fn measure(&self, survey: &Survey, phase: Phase) -> Layout {
-        layout::compute(&survey.question, phase, &|text, max_width| {
-            self.surface
-                .text_height(text, FontRole::Question, max_width)
-        })
+    /// Lay the card out for `phase` of `survey`.
+    fn lay_out(&self, survey: &Survey, phase: Phase) -> Layout {
+        let measure = |text: &str, font: FontRole, max_width: f64| {
+            self.surface.text_height(text, font, max_width)
+        };
+        match (phase, &survey.follow_up) {
+            (Phase::Question, _) => layout::question(&survey.question, &measure),
+            (Phase::FollowUp, Some(follow_up)) => layout::follow_up(follow_up, &measure),
+            _ => layout::thanks(),
+        }
     }
 
     fn present(&self) {
@@ -537,43 +615,30 @@ impl<S: Surface + 'static> Controller<S> {
 
     /// The person clicked something on the card.
     fn activate(self: &Rc<Self>, hit: Hit) {
-        let Some(survey) = self.state.borrow().survey.clone() else {
-            return;
+        let (survey, phase) = {
+            let state = self.state.borrow();
+            let Some(survey) = state.survey.clone() else {
+                return;
+            };
+            (survey, state.layout.phase)
         };
-        match hit {
-            Hit::Close => {
+        match (phase, hit) {
+            (Phase::Question, Hit::Close) => {
                 self.hide();
                 self.emit(Event::Dismissed {
                     survey_id: survey.id,
                 });
             }
-            Hit::Option(index) => {
-                let Some(label) = survey.question.options().get(index).cloned() else {
+            (Phase::Question, Hit::Option(index)) => {
+                let Some(value) = survey.question.answer_at(index) else {
                     return;
                 };
-                let thanks = self.measure(&survey, Phase::Thanks);
-                {
-                    let mut state = self.state.borrow_mut();
-                    state.layout = thanks;
-                    state.hover = None;
-                    state.pressed = None;
+                // Change the card before calling out, so that a sink which
+                // shows another card is not undone by what follows here.
+                match survey.follow_up.as_ref().filter(|f| f.follows(&value)) {
+                    Some(follow_up) => self.ask_follow_up(&survey, follow_up),
+                    None => self.say_thanks(),
                 }
-                self.present();
-
-                // Schedule the hide before calling out, so a sink that shows
-                // another card is not cut short by this timer.
-                let generation = self.generation.get();
-                let weak = Rc::downgrade(self);
-                self.surface.after(
-                    THANKS_MS,
-                    Box::new(move || {
-                        if let Some(controller) = weak.upgrade()
-                            && controller.generation.get() == generation
-                        {
-                            controller.hide();
-                        }
-                    }),
-                );
 
                 // An answered survey may never need asking again, so this
                 // is written down before anyone is told.
@@ -587,11 +652,95 @@ impl<S: Surface + 'static> Controller<S> {
                 self.emit(Event::Answered(Answer {
                     survey_id: survey.id,
                     question_id: survey.question.id,
-                    value: AnswerValue::Choice { index, label },
+                    value,
                     answered_at: SystemTime::now(),
                 }));
             }
+            // The question was answered and that has been reported. Closing
+            // the follow-up is not a dismissal of the survey.
+            (Phase::FollowUp, Hit::Close) => self.hide(),
+            (Phase::FollowUp, Hit::Skip) => self.skip_follow_up(),
+            (Phase::FollowUp, Hit::Send) => self.send_follow_up(),
+            _ => {}
         }
+    }
+
+    /// Swap the answers for the follow-up and its text box.
+    fn ask_follow_up(&self, survey: &Survey, follow_up: &FollowUp) {
+        let layout = self.lay_out(survey, Phase::FollowUp);
+        let text_box = layout.text_box;
+        {
+            let mut state = self.state.borrow_mut();
+            state.layout = layout;
+            state.hover = None;
+            state.pressed = None;
+            state.typing = false;
+        }
+        self.present();
+        self.surface
+            .show_text_box(text_box, follow_up.placeholder.as_deref().unwrap_or(""));
+    }
+
+    /// Leave the follow-up unanswered. The question itself was answered, so
+    /// the card still says thanks.
+    fn skip_follow_up(self: &Rc<Self>) {
+        if self.state.borrow().layout.phase == Phase::FollowUp {
+            self.say_thanks();
+        }
+    }
+
+    /// Report what was typed into the follow-up, if anything was.
+    fn send_follow_up(self: &Rc<Self>) {
+        let (survey, follow_up) = {
+            let state = self.state.borrow();
+            if state.layout.phase != Phase::FollowUp {
+                return;
+            }
+            let Some(survey) = state.survey.clone() else {
+                return;
+            };
+            let Some(follow_up) = survey.follow_up.clone() else {
+                return;
+            };
+            (survey, follow_up)
+        };
+        // Read the box before it is taken away.
+        let text = tidy(&self.surface.text_box_text());
+        self.say_thanks();
+        if !text.is_empty() {
+            self.emit(Event::Answered(Answer {
+                survey_id: survey.id,
+                question_id: follow_up.id,
+                value: AnswerValue::Text { text },
+                answered_at: SystemTime::now(),
+            }));
+        }
+    }
+
+    /// Show the thank-you, and take the card away a moment later.
+    fn say_thanks(self: &Rc<Self>) {
+        self.surface.hide_text_box();
+        {
+            let mut state = self.state.borrow_mut();
+            state.layout = layout::thanks();
+            state.hover = None;
+            state.pressed = None;
+            state.typing = false;
+        }
+        self.present();
+
+        let generation = self.generation.get();
+        let weak = Rc::downgrade(self);
+        self.surface.after(
+            THANKS_MS,
+            Box::new(move || {
+                if let Some(controller) = weak.upgrade()
+                    && controller.generation.get() == generation
+                {
+                    controller.hide();
+                }
+            }),
+        );
     }
 
     /// Tell every sink about `event` now, after anything still waiting to be
@@ -648,6 +797,17 @@ impl<S: Surface + 'static> Controller<S> {
     }
 }
 
+/// What someone typed, without the space around it and cut to a length
+/// that is safe to keep.
+fn tidy(text: &str) -> String {
+    text.trim()
+        .chars()
+        .take(MAX_TEXT)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
 /// Say on standard error what was decided, when that is switched on.
 fn explain(survey_id: &str, decision: &Decision) {
     match decision {
@@ -678,6 +838,11 @@ mod tests {
         dismissed: Cell<u32>,
         redraws: Cell<u32>,
         timers: RefCell<Vec<Timer>>,
+        /// Where the text box is and what it shows when empty, while up.
+        text_box: RefCell<Option<(layout::Rect, String)>>,
+        /// What the person has typed into it.
+        typed: RefCell<String>,
+        text_box_hides: Cell<u32>,
     }
 
     impl Surface for FakeSurface {
@@ -696,9 +861,39 @@ mod tests {
         fn after(&self, ms: u64, f: Box<dyn FnOnce()>) {
             self.timers.borrow_mut().push((ms, f));
         }
+        fn show_text_box(&self, rect: layout::Rect, placeholder: &str) {
+            let mut text_box = self.text_box.borrow_mut();
+            match text_box.as_mut() {
+                // Already up: it moves, and keeps its placeholder and text.
+                Some(existing) => existing.0 = rect,
+                None => *text_box = Some((rect, placeholder.to_owned())),
+            }
+        }
+        fn hide_text_box(&self) {
+            self.text_box_hides.set(self.text_box_hides.get() + 1);
+            *self.text_box.borrow_mut() = None;
+            self.typed.borrow_mut().clear();
+        }
+        fn text_box_text(&self) -> String {
+            self.typed.borrow().clone()
+        }
     }
 
     impl FakeSurface {
+        /// What a person does at the keyboard once they have clicked into
+        /// the box.
+        fn type_text(&self, text: &str) {
+            assert!(
+                self.text_box.borrow().is_some(),
+                "there is no box to type in"
+            );
+            self.typed.borrow_mut().push_str(text);
+        }
+
+        fn has_text_box(&self) -> bool {
+            self.text_box.borrow().is_some()
+        }
+
         fn fire_timers(&self) {
             let timers: Vec<_> = self.timers.borrow_mut().drain(..).collect();
             for (_, f) in timers {
@@ -1089,6 +1284,322 @@ mod tests {
         f.controller.show(survey());
         f.controller.relayout();
         assert_eq!(f.controller.surface().presented.borrow().len(), 2);
+    }
+
+    // --- Scores, longer lists and follow-ups ----------------------------
+
+    /// "How was that export?", and "What went wrong?" for anyone who says
+    /// "Bad".
+    fn with_follow_up() -> Survey {
+        survey().follow_up(
+            FollowUp::text("What went wrong?")
+                .after_choices([0])
+                .placeholder("A few words"),
+        )
+    }
+
+    /// The last thing the sinks were told.
+    fn last_event(f: &Fixture) -> Option<Event> {
+        f.events.lock().unwrap().last().cloned()
+    }
+
+    fn answered_text(f: &Fixture) -> Vec<(String, String)> {
+        f.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                Event::Answered(answer) => match &answer.value {
+                    AnswerValue::Text { text } => Some((answer.question_id.clone(), text.clone())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_score_answers_with_the_number_picked() {
+        let f = fixture();
+        f.controller.show(
+            Survey::score("recommend", "How likely are you to recommend it?", 0, 10)
+                .labels("Not likely", "Very likely"),
+        );
+        // Eleven numbers, and words under them, make a taller card.
+        assert_eq!(
+            f.controller.surface().presented.borrow().last(),
+            Some(&(300.0, 99.0))
+        );
+        click(&f.controller, Hit::Option(7));
+        let Some(Event::Answered(answer)) = last_event(&f) else {
+            panic!("expected an answer");
+        };
+        assert_eq!(answer.survey_id, "recommend");
+        assert_eq!(answer.value, AnswerValue::Score { score: 7 });
+        // And then thanks, as for any other answer.
+        assert_eq!(
+            f.controller.surface().presented.borrow().last(),
+            Some(&(300.0, 44.0))
+        );
+    }
+
+    #[test]
+    fn a_score_that_starts_at_one_reports_the_number_shown() {
+        let f = fixture();
+        f.controller
+            .show(Survey::score("stars", "How was it?", 1, 5));
+        click(&f.controller, Hit::Option(0));
+        let Some(Event::Answered(answer)) = last_event(&f) else {
+            panic!("expected an answer");
+        };
+        assert_eq!(answer.value, AnswerValue::Score { score: 1 });
+        assert!(
+            f.controller.rect_of(Hit::Option(0)).is_none(),
+            "thanks has no buttons"
+        );
+    }
+
+    #[test]
+    fn a_longer_list_is_stacked_and_answered_like_a_short_one() {
+        let f = fixture();
+        f.controller.show(Survey::choice(
+            "heard",
+            "How did you hear about us?",
+            ["A friend", "YouTube", "Discord", "Search", "Somewhere else"],
+        ));
+        let first = f.controller.rect_of(Hit::Option(0)).unwrap();
+        let last = f.controller.rect_of(Hit::Option(4)).unwrap();
+        assert_eq!(first.x, last.x, "one under another");
+        assert!(last.y > first.y);
+
+        click(&f.controller, Hit::Option(4));
+        let Some(Event::Answered(answer)) = last_event(&f) else {
+            panic!("expected an answer");
+        };
+        assert_eq!(
+            answer.value,
+            AnswerValue::Choice {
+                index: 4,
+                label: "Somewhere else".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn a_follow_up_comes_up_only_after_the_answers_it_names() {
+        let f = fixture();
+        f.controller.show(with_follow_up());
+        click(&f.controller, Hit::Option(2));
+        assert!(
+            !f.controller.surface().has_text_box(),
+            "\"Good\" needs no why"
+        );
+        f.controller.surface().fire_timers();
+        assert!(!f.visible());
+
+        f.controller.show(with_follow_up());
+        click(&f.controller, Hit::Option(0));
+        // The first answer is reported straight away, follow-up or not.
+        assert!(matches!(
+            last_event(&f),
+            Some(Event::Answered(answer)) if answer.question_id == "q1"
+        ));
+        // The card is now the follow-up: a box, Skip and Send, and no thanks
+        // on the way.
+        let surface = f.controller.surface();
+        let text_box = surface.text_box.borrow().clone().expect("a text box");
+        assert_eq!(text_box.1, "A few words");
+        assert!(f.controller.rect_of(Hit::Send).is_some());
+        assert!(f.controller.rect_of(Hit::Option(0)).is_none());
+        assert!(f.visible());
+        assert!(surface.pending().iter().all(|ms| *ms != THANKS_MS));
+    }
+
+    #[test]
+    fn sending_a_follow_up_reports_what_was_typed() {
+        let f = fixture();
+        f.controller.show(with_follow_up());
+        click(&f.controller, Hit::Option(0));
+        f.controller
+            .surface()
+            .type_text("  The audio was out of sync \n");
+        click(&f.controller, Hit::Send);
+
+        assert_eq!(
+            answered_text(&f),
+            [("q2".to_owned(), "The audio was out of sync".to_owned())]
+        );
+        let surface = f.controller.surface();
+        assert!(!surface.has_text_box());
+        assert_eq!(surface.presented.borrow().last(), Some(&(300.0, 44.0)));
+        surface.fire_timers();
+        assert!(!f.visible());
+    }
+
+    #[test]
+    fn skipping_a_follow_up_reports_nothing_more_and_still_says_thanks() {
+        let f = fixture();
+        f.controller.show(with_follow_up());
+        click(&f.controller, Hit::Option(0));
+        let before = f.events.lock().unwrap().len();
+        f.controller.surface().type_text("never mind");
+        click(&f.controller, Hit::Skip);
+
+        assert_eq!(f.events.lock().unwrap().len(), before);
+        assert!(!f.controller.surface().has_text_box());
+        assert_eq!(
+            f.controller.surface().presented.borrow().last(),
+            Some(&(300.0, 44.0))
+        );
+    }
+
+    #[test]
+    fn sending_nothing_is_the_same_as_skipping() {
+        let f = fixture();
+        f.controller.show(with_follow_up());
+        click(&f.controller, Hit::Option(0));
+        f.controller.surface().type_text("   \n ");
+        click(&f.controller, Hit::Send);
+        assert!(answered_text(&f).is_empty());
+        assert!(!f.controller.surface().has_text_box());
+    }
+
+    #[test]
+    fn closing_a_follow_up_is_not_a_dismissal() {
+        let f = fixture();
+        f.controller.show(with_follow_up());
+        click(&f.controller, Hit::Option(0));
+        click(&f.controller, Hit::Close);
+        assert!(!f.visible());
+        assert!(!f.controller.surface().has_text_box());
+        // The question was answered. Nobody is told it was waved away.
+        assert_eq!(f.outcomes().len(), 1);
+        assert!(matches!(f.outcomes()[0], Event::Answered(_)));
+    }
+
+    #[test]
+    fn return_sends_and_escape_skips() {
+        let f = fixture();
+        f.controller.show(with_follow_up());
+        click(&f.controller, Hit::Option(0));
+        f.controller.surface().type_text("Too slow");
+        f.controller.text_submitted();
+        assert_eq!(
+            answered_text(&f),
+            [("q2".to_owned(), "Too slow".to_owned())]
+        );
+
+        f.controller.show(with_follow_up());
+        click(&f.controller, Hit::Option(0));
+        f.controller.surface().type_text("half a thought");
+        f.controller.text_cancelled();
+        assert_eq!(answered_text(&f).len(), 1, "nothing more was sent");
+        assert!(!f.controller.surface().has_text_box());
+
+        // Neither does anything once the follow-up is gone.
+        f.controller.text_submitted();
+        f.controller.text_cancelled();
+        assert_eq!(answered_text(&f).len(), 1);
+    }
+
+    #[test]
+    fn what_is_typed_is_cut_to_a_safe_length() {
+        let f = fixture();
+        f.controller.show(with_follow_up());
+        click(&f.controller, Hit::Option(0));
+        f.controller.surface().type_text(&"x".repeat(5_000));
+        click(&f.controller, Hit::Send);
+        assert_eq!(answered_text(&f)[0].1.chars().count(), MAX_TEXT);
+    }
+
+    #[test]
+    fn the_card_redraws_when_the_box_takes_or_gives_up_the_keyboard() {
+        let f = fixture();
+        f.controller.show(with_follow_up());
+        click(&f.controller, Hit::Option(0));
+        let surface = f.controller.surface();
+        let before = surface.redraws.get();
+        f.controller.text_focus_changed(true);
+        f.controller.text_focus_changed(true);
+        assert_eq!(surface.redraws.get(), before + 1);
+        f.controller.text_focus_changed(false);
+        assert_eq!(surface.redraws.get(), before + 2);
+    }
+
+    #[test]
+    fn whatever_takes_the_card_away_takes_the_box_with_it() {
+        // Hiding, as going quiet does.
+        let f = fixture();
+        f.controller.show(with_follow_up());
+        click(&f.controller, Hit::Option(0));
+        f.controller.hide();
+        assert!(!f.controller.surface().has_text_box());
+
+        // Another card taking its place.
+        f.controller.show(with_follow_up());
+        click(&f.controller, Hit::Option(0));
+        f.controller.show(survey());
+        assert!(!f.controller.surface().has_text_box());
+        assert!(f.controller.rect_of(Hit::Option(0)).is_some());
+
+        // The host window closing.
+        f.controller.show(with_follow_up());
+        click(&f.controller, Hit::Option(0));
+        f.controller.host_closed();
+        assert!(!f.controller.surface().has_text_box());
+    }
+
+    #[test]
+    fn laying_out_again_moves_the_box_and_keeps_what_was_typed() {
+        let f = fixture();
+        f.controller.show(with_follow_up());
+        click(&f.controller, Hit::Option(0));
+        f.controller.surface().type_text("half a sentence");
+        f.controller.relayout();
+        let surface = f.controller.surface();
+        assert_eq!(surface.text_box_text(), "half a sentence");
+        assert_eq!(
+            surface.text_box.borrow().as_ref().map(|b| b.1.as_str()),
+            Some("A few words")
+        );
+    }
+
+    #[test]
+    fn a_low_score_can_be_asked_why() {
+        let recommend = || {
+            Survey::score("recommend", "How likely?", 0, 10)
+                .follow_up(FollowUp::text("What would make it better?").after_score_at_most(6))
+        };
+        let f = fixture();
+        f.controller.show(recommend());
+        click(&f.controller, Hit::Option(9));
+        assert!(!f.controller.surface().has_text_box());
+
+        f.controller.show(recommend());
+        click(&f.controller, Hit::Option(3));
+        assert!(f.controller.surface().has_text_box());
+        f.controller.surface().type_text("Faster exports");
+        click(&f.controller, Hit::Send);
+        assert_eq!(
+            answered_text(&f),
+            [("q2".to_owned(), "Faster exports".to_owned())]
+        );
+    }
+
+    #[test]
+    fn an_answered_survey_stays_answered_when_its_follow_up_is_skipped() {
+        let f = fixture();
+        f.controller.add_surveys(vec![
+            with_follow_up().when(Rule::on("export-finished").until_answered(days(1))),
+        ]);
+        assert!(f.track("export-finished", T0).is_some());
+        click(&f.controller, Hit::Option(0));
+        click(&f.controller, Hit::Skip);
+        f.controller.surface().fire_timers();
+        assert_eq!(
+            f.refusal("export-finished", "export-quality", T0 + 30 * DAY),
+            Some(Skip::Answered)
+        );
     }
 
     // --- Saying that a card went up -------------------------------------

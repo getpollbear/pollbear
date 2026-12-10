@@ -49,11 +49,15 @@ jobs:
       - name: Build
         run: cargo build --locked -p pollbear-ffi -p host-winit -p host-egui -p host-iced -p host-tauri
 
+      # Each self-test also saves pictures of the card as it goes (the score,
+      # the stacked list, the follow-up before and after typing), which are
+      # uploaded further down. Nobody is watching the runner's screen.
       - name: Self-test, winit
         timeout-minutes: 3
         env:
           POLLBEAR_SELFTEST: "1"
           POLLBEAR_SELFTEST_FULL: "1"
+          POLLBEAR_SELFTEST_PNG: pictures/winit
         shell: bash
         run: ./target/debug/host-winit
 
@@ -66,6 +70,7 @@ jobs:
         env:
           POLLBEAR_SELFTEST: "1"
           POLLBEAR_SELFTEST_FULL: "1"
+          POLLBEAR_SELFTEST_PNG: pictures/egui
         shell: bash
         run: ./target/debug/host-egui
 
@@ -75,6 +80,7 @@ jobs:
         env:
           POLLBEAR_SELFTEST: "1"
           POLLBEAR_SELFTEST_FULL: "1"
+          POLLBEAR_SELFTEST_PNG: pictures/iced
         shell: bash
         run: ./target/debug/host-iced
 
@@ -84,11 +90,12 @@ jobs:
         env:
           POLLBEAR_SELFTEST: "1"
           POLLBEAR_SELFTEST_FULL: "1"
+          POLLBEAR_SELFTEST_PNG: pictures/tauri
         shell: bash
         run: ./target/debug/host-tauri
 
-      # Nobody is watching the runner's screen, so save what it shows: each
-      # host is started normally and the whole screen is captured.
+      # And the whole screen, with each host started the way a person would
+      # start it.
       - name: Pictures of the card
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh

@@ -128,6 +128,41 @@ impl Panel {
         Some("posted to the application's event queue".to_owned())
     }
 
+    /// Type `text` as key presses posted to the application's event queue,
+    /// aimed at whichever window has the keyboard at that moment. If that
+    /// is not the card, the card does not get them, which is what a check
+    /// wants to find out. A carriage return is the Return key.
+    pub(crate) fn debug_type(&self, text: &str) {
+        let inner = &self.0;
+        let app = NSApplication::sharedApplication(inner.mtm);
+        let Some(key_window) = app.keyWindow() else {
+            return;
+        };
+        let now = NSProcessInfo::processInfo().systemUptime();
+        for character in text.chars() {
+            let characters = NSString::from_str(&character.to_string());
+            // Only Return needs its real key code; text goes by its characters.
+            let key_code = if character == '\r' { 36 } else { 0 };
+            for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
+                let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                    kind,
+                    NSPoint::new(0.0, 0.0),
+                    NSEventModifierFlags::empty(),
+                    now,
+                    key_window.windowNumber(),
+                    None,
+                    &characters,
+                    &characters,
+                    false,
+                    key_code,
+                );
+                if let Some(event) = event {
+                    app.postEvent_atStart(&event, false);
+                }
+            }
+        }
+    }
+
     /// Render the card's own pixels to a PNG. Needs no screen-recording
     /// permission because the view draws into an offscreen bitmap.
     pub(crate) fn debug_render_png(&self, path: &Path) -> io::Result<()> {

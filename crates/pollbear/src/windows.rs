@@ -9,6 +9,12 @@
 //! The window paints what the controller tells it to and reports the pointer
 //! back. Nothing here decides how the card behaves: that is `controller.rs`.
 //!
+//! The card never takes the keyboard, with one exception: a follow-up puts
+//! an `EDIT` control inside it, and a click into that control brings the
+//! card forward until the follow-up is sent, skipped or closed. The control
+//! gets a window procedure of ours in front of its own, to hear Return and
+//! Escape and to draw the grey words an empty box shows.
+//!
 //! Drawing is plain GDI for now: it is the smallest thing that puts the card
 //! on screen. The card draws its own hairline edge, because Windows only
 //! rounds and shadows a window when it has a GPU to do it with.
@@ -28,11 +34,11 @@ use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CLEARTYPE_QUALITY, ClientToScreen, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DT_CALCRECT,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER,
     DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect,
-    FrameRect, GetDC, GetStockObject, HDC, HFONT, InvalidateRect, LineTo, MoveToEx, NULL_PEN,
-    PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SRCCOPY, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    FrameRect, GetDC, GetStockObject, GetTextMetricsW, HBRUSH, HDC, HFONT, InvalidateRect, LineTo,
+    MoveToEx, NULL_PEN, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SRCCOPY, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -40,25 +46,30 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThrea
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetFocus, SetActiveWindow, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+    VK_RETURN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, EVENT_OBJECT_LOCATIONCHANGE,
-    GA_ROOT, GWLP_USERDATA, GetAncestor, GetClientRect, GetWindowLongPtrW,
-    GetWindowThreadProcessId, IDC_ARROW, IsWindow, KillTimer, LoadCursorW, MA_NOACTIVATE,
-    OBJID_WINDOW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOOWNERZORDER, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WINEVENT_OUTOFCONTEXT, WM_APP, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    CS_DROPSHADOW, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE,
+    ES_AUTOHSCROLL, EVENT_OBJECT_LOCATIONCHANGE, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, GetAncestor,
+    GetClientRect, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, HideCaret, IDC_ARROW, IsChild, IsWindow, KillTimer, LoadCursorW,
+    MA_ACTIVATE, MA_NOACTIVATE, OBJID_WINDOW, PostMessageW, RegisterClassW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowCaret, ShowWindow,
+    WINEVENT_OUTOFCONTEXT, WM_APP, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WS_VISIBLE,
 };
 
 use crate::Error;
-use crate::controller::{Controller, Surface};
+use crate::controller::{Controller, MAX_TEXT, Surface};
 use crate::guard::guard;
 use crate::layout::{self, Rect};
 use crate::paint::{Align, FontRole, Painter};
-use crate::theme::Rgba;
+use crate::theme::{Rgba, Theme};
 
 #[cfg(feature = "selftest")]
 #[path = "windows_selftest.rs"]
@@ -72,6 +83,11 @@ const DWMWCP_ROUND: u32 = 2;
 // From winuser.h. The bindings file this under the common-controls feature,
 // which is not worth enabling for one constant.
 const WM_MOUSELEAVE: u32 = 0x02A3;
+
+// From winuser.h, filed under the same feature: the most characters an edit
+// control takes, and the rectangle it sets its text in.
+const EM_LIMITTEXT: u32 = 0x00C5;
+const EM_GETRECT: u32 = 0x00B2;
 
 /// Private message: `lparam` is a leaked `Box<Box<dyn FnOnce() + Send>>` to
 /// run on this thread. This is how other threads reach the UI thread.
@@ -102,6 +118,25 @@ struct Inner {
     /// Whether Windows is set to dark mode for apps. Refreshed when the
     /// system says settings changed.
     dark: Cell<bool>,
+    /// The follow-up's text box, an edit control inside the card, while one
+    /// is up. Null otherwise.
+    edit: Cell<HWND>,
+    /// The edit control's own window procedure, which ours stands in front
+    /// of.
+    edit_proc: Cell<isize>,
+    /// The font and the background brush lent to the text box. Ours to
+    /// delete.
+    edit_font: Cell<HFONT>,
+    edit_brush: Cell<HBRUSH>,
+    /// The screen scale `edit_font` was made for.
+    edit_scale: Cell<f64>,
+    /// The grey words an empty text box shows, as Windows wants them, and
+    /// whether they are on screen now. Drawn here, because the control only
+    /// does it for hosts that load version 6 of the common controls.
+    placeholder: RefCell<Vec<u16>>,
+    placeholder_drawn: Cell<bool>,
+    /// The host's window that had the keyboard before the text box took it.
+    focus_before: Cell<HWND>,
 }
 
 pub(crate) struct Panel(Rc<Inner>);
@@ -133,7 +168,9 @@ impl Panel {
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 class.as_ptr(),
                 null(),
-                WS_POPUP,
+                // Clip children: the text box is a window inside this one,
+                // and the card must not paint over it.
+                WS_POPUP | WS_CLIPCHILDREN,
                 0,
                 0,
                 10,
@@ -172,6 +209,14 @@ impl Panel {
                 shown: Cell::new(false),
                 measured_scale: Cell::new(1.0),
                 dark: Cell::new(system_uses_dark()),
+                edit: Cell::new(null_mut()),
+                edit_proc: Cell::new(0),
+                edit_font: Cell::new(null_mut()),
+                edit_brush: Cell::new(null_mut()),
+                edit_scale: Cell::new(1.0),
+                placeholder: RefCell::new(Vec::new()),
+                placeholder_drawn: Cell::new(false),
+                focus_before: Cell::new(null_mut()),
             });
 
             // The window procedure finds its panel through this pointer. It
@@ -271,23 +316,277 @@ impl Surface for Panel {
     }
 
     fn after(&self, ms: u64, f: Box<dyn FnOnce()>) {
+        self.0.after(ms, f);
+    }
+
+    fn show_text_box(&self, rect: Rect, placeholder: &str) {
         let inner = &self.0;
         let hwnd = inner.hwnd.get();
         if hwnd.is_null() {
             return;
         }
-        let id = inner.next_timer.get();
-        inner.next_timer.set(id + 1);
-        inner.timers.borrow_mut().insert(id, f);
-        // SAFETY: Win32 call on our own window; the timer is delivered as
-        // WM_TIMER to `wndproc`.
-        unsafe { SetTimer(hwnd, id, ms.min(u64::from(u32::MAX)) as u32, None) };
+        let scale = inner.scale();
+        // SAFETY: Win32 calls on windows this panel owns; results are
+        // checked where they matter.
+        unsafe {
+            let existing = inner.edit.get();
+            if !existing.is_null() {
+                // The card moved, perhaps to a screen with another scale.
+                // What has been typed stays.
+                if (scale - inner.edit_scale.get()).abs() > f64::EPSILON {
+                    let font = make_text_font(scale);
+                    SendMessageW(existing, WM_SETFONT, font as WPARAM, 1);
+                    let old = inner.edit_font.replace(font);
+                    if !old.is_null() {
+                        DeleteObject(old);
+                    }
+                    inner.edit_scale.set(scale);
+                }
+                let (x, y, width, height) = inner.edit_frame(rect, inner.edit_font.get());
+                SetWindowPos(
+                    existing,
+                    null_mut(),
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+                return;
+            }
+
+            let font = make_text_font(scale);
+            let (x, y, width, height) = inner.edit_frame(rect, font);
+            let class = wide("EDIT");
+            let edit = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                // One line, scrolling sideways when the text is longer. No
+                // border: the card draws the box around it.
+                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+                x,
+                y,
+                width,
+                height,
+                hwnd,
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            if edit.is_null() {
+                DeleteObject(font);
+                return;
+            }
+            SendMessageW(edit, WM_SETFONT, font as WPARAM, 1);
+            SendMessageW(edit, EM_LIMITTEXT, MAX_TEXT, 0);
+            *inner.placeholder.borrow_mut() = wide(placeholder);
+            inner.placeholder_drawn.set(false);
+            inner.edit_font.set(font);
+            inner.edit_scale.set(scale);
+            // Our procedure goes in front of the control's own, to hear
+            // Return, Escape, and the keyboard coming and going. It finds
+            // this panel through the control's user data.
+            SetWindowLongPtrW(edit, GWLP_USERDATA, Rc::as_ptr(inner) as isize);
+            let before = SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize);
+            inner.edit_proc.set(before);
+            inner.edit.set(edit);
+        }
+    }
+
+    fn hide_text_box(&self) {
+        self.0.remove_text_box(true);
+    }
+
+    fn text_box_text(&self) -> String {
+        let edit = self.0.edit.get();
+        if edit.is_null() {
+            return String::new();
+        }
+        // SAFETY: Win32 calls on our own control, with a buffer of the
+        // length it asked for.
+        unsafe {
+            let length = GetWindowTextLengthW(edit).max(0) as usize;
+            let mut buffer = vec![0u16; length + 1];
+            let copied = GetWindowTextW(edit, buffer.as_mut_ptr(), buffer.len() as i32);
+            String::from_utf16_lossy(&buffer[..(copied.max(0) as usize).min(length)])
+        }
     }
 }
 
 impl Inner {
     fn controller(&self) -> Option<Rc<Controller>> {
         self.controller.borrow().upgrade()
+    }
+
+    /// Run `f` once on this thread after `ms` milliseconds.
+    fn after(&self, ms: u64, f: Box<dyn FnOnce()>) {
+        let hwnd = self.hwnd.get();
+        if hwnd.is_null() {
+            return;
+        }
+        let id = self.next_timer.get();
+        self.next_timer.set(id + 1);
+        self.timers.borrow_mut().insert(id, f);
+        // SAFETY: Win32 call on our own window; the timer is delivered as
+        // WM_TIMER to `wndproc`.
+        unsafe { SetTimer(hwnd, id, ms.min(u64::from(u32::MAX)) as u32, None) };
+    }
+
+    /// Tell the controller on a later turn of the message loop. What it does
+    /// next destroys the text box, which must not happen while the box is
+    /// still in the middle of a message of its own.
+    fn soon(&self, f: impl FnOnce(&Rc<Controller>) + 'static) {
+        let controller = self.controller.borrow().clone();
+        self.after(
+            0,
+            Box::new(move || {
+                if let Some(controller) = controller.upgrade() {
+                    f(&controller);
+                }
+            }),
+        );
+    }
+
+    /// Take the text box away. If it had the keyboard and `give_back` is
+    /// set, the host gets the keyboard back.
+    fn remove_text_box(&self, give_back: bool) {
+        let edit = self.edit.replace(null_mut());
+        if edit.is_null() {
+            return;
+        }
+        // SAFETY: Win32 calls on a control this panel made.
+        unsafe {
+            let had_keyboard = GetFocus() == edit;
+            // The control's own procedure goes back first, so that nothing
+            // it is sent from here on comes near this panel.
+            SetWindowLongPtrW(edit, GWLP_WNDPROC, self.edit_proc.replace(0));
+            SetWindowLongPtrW(edit, GWLP_USERDATA, 0);
+            if had_keyboard && give_back {
+                // While the control still exists: Windows hands the keyboard
+                // of a window it destroys to that window's parent, the card.
+                self.return_keyboard();
+            }
+            DestroyWindow(edit);
+        }
+        self.free_text_box_things();
+    }
+
+    /// Delete what was made for the text box, once the control is gone.
+    fn free_text_box_things(&self) {
+        for object in [
+            self.edit_font.replace(null_mut()),
+            self.edit_brush.replace(null_mut()),
+        ] {
+            if !object.is_null() {
+                // SAFETY: a font or brush this panel made, no longer in use.
+                unsafe { DeleteObject(object) };
+            }
+        }
+        self.placeholder.borrow_mut().clear();
+        self.placeholder_drawn.set(false);
+    }
+
+    /// Remember `window` as where the keyboard goes back to, if it is the
+    /// host's: its top-level window or anything inside that.
+    fn note_focus_before(&self, window: HWND) {
+        // SAFETY: Win32 query; a dead handle just makes it say no.
+        let hosts = !window.is_null()
+            && (window == self.owner || unsafe { IsChild(self.owner, window) } != 0);
+        if hosts {
+            self.focus_before.set(window);
+        }
+    }
+
+    /// Give the keyboard back to the host: to whichever of its windows had
+    /// it before the text box did, or else to its top-level window.
+    fn return_keyboard(&self) {
+        let before = self.focus_before.replace(null_mut());
+        // SAFETY: Win32 calls on handles that are checked first.
+        unsafe {
+            let target = if !before.is_null() && IsWindow(before) != 0 {
+                before
+            } else {
+                self.owner
+            };
+            // Setting the focus also makes that window's top-level window
+            // the active one again.
+            SetFocus(target);
+            if target != self.owner && GetFocus() != target {
+                SetFocus(self.owner);
+            }
+        }
+    }
+
+    /// Where the text box's control goes for a box the card draws at `rect`:
+    /// inside its edge, one line of `font` high, in the middle. In pixels.
+    fn edit_frame(&self, rect: Rect, font: HFONT) -> (i32, i32, i32, i32) {
+        let scale = self.scale();
+        let px = |v: f64| (v * scale).round() as i32;
+        let hwnd = self.hwnd.get();
+        // SAFETY: GDI calls on a DC we get and release here.
+        let line = unsafe {
+            let dc = GetDC(hwnd);
+            let previous = SelectObject(dc, font);
+            let mut metrics: TEXTMETRICW = zeroed();
+            GetTextMetricsW(dc, &mut metrics);
+            SelectObject(dc, previous);
+            ReleaseDC(hwnd, dc);
+            metrics.tmHeight
+        };
+        let (top, bottom) = (px(rect.y), px(rect.y + rect.h));
+        // Never over the box's own edge.
+        let height = line.clamp(1, (bottom - top - 2).max(1));
+        let left = px(rect.x + layout::TEXT_BOX_INSET);
+        let right = px(rect.x + rect.w - layout::TEXT_BOX_INSET);
+        (
+            left,
+            top + (bottom - top - height) / 2,
+            (right - left).max(1),
+            height,
+        )
+    }
+
+    /// Draw the grey words an empty text box shows, over what the control
+    /// has just painted.
+    fn draw_placeholder(&self, edit: HWND) {
+        let placeholder = self.placeholder.borrow();
+        // One element is only the terminator.
+        if placeholder.len() < 2 {
+            return;
+        }
+        let theme = Theme::for_dark(self.dark.get());
+        // SAFETY: GDI calls on a DC we get and release here; the caret is
+        // put back as it was.
+        unsafe {
+            // Where the control sets its own text, so the words line up
+            // with what gets typed over them.
+            let mut rect: RECT = zeroed();
+            SendMessageW(edit, EM_GETRECT, 0, (&raw mut rect) as LPARAM);
+            if rect.right <= rect.left || rect.bottom <= rect.top {
+                GetClientRect(edit, &mut rect);
+            }
+            // The caret is drawn by inverting what is under it. Drawing
+            // while it shows would leave a mark behind.
+            let hidden = HideCaret(edit) != 0;
+            let dc = GetDC(edit);
+            let previous = SelectObject(dc, self.edit_font.get());
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, colorref(theme.muted));
+            DrawTextW(
+                dc,
+                placeholder.as_ptr(),
+                -1,
+                &mut rect,
+                DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            SelectObject(dc, previous);
+            ReleaseDC(edit, dc);
+            if hidden {
+                ShowCaret(edit);
+            }
+        }
+        self.placeholder_drawn.set(true);
     }
 
     /// Pixels per layout unit, taken from the owner because that is the
@@ -445,8 +744,13 @@ impl Drop for Inner {
             }
             let hwnd = self.hwnd.get();
             if !hwnd.is_null() {
-                // Clear the back-pointer first: DestroyWindow sends messages.
+                // Clear the back-pointer first: destroying a window sends
+                // messages, and this panel is past being found by them.
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            // The text box clears its own back-pointer before it goes.
+            self.remove_text_box(false);
+            if !hwnd.is_null() {
                 DestroyWindow(hwnd);
             }
         }
@@ -627,6 +931,7 @@ fn horizontal(align: Align) -> u32 {
     match align {
         Align::Left => DT_LEFT,
         Align::Center => DT_CENTER,
+        Align::Right => DT_RIGHT,
     }
 }
 
@@ -677,6 +982,37 @@ unsafe extern "system" fn wndproc(
             WM_ERASEBKGND => Some(1),
             // Never take activation from the host when clicked.
             WM_MOUSEACTIVATE => Some(MA_NOACTIVATE as LRESULT),
+            WM_SETFOCUS => {
+                // The card itself never keeps the keyboard. It passes it on
+                // to its text box if one is up, and straight back if not.
+                inner.note_focus_before(wparam as HWND);
+                let edit = inner.edit.get();
+                if edit.is_null() {
+                    inner.return_keyboard();
+                } else {
+                    // SAFETY: Win32 call on our own control.
+                    unsafe { SetFocus(edit) };
+                }
+                Some(0)
+            }
+            WM_COMMAND => {
+                // What is in the text box changed. The control redraws only
+                // the part that did, which would leave the grey words of an
+                // empty box half painted over, or not put them back.
+                let edit = inner.edit.get();
+                if !edit.is_null()
+                    && lparam as HWND == edit
+                    && ((wparam >> 16) & 0xFFFF) as u32 == EN_CHANGE
+                {
+                    // SAFETY: Win32 calls on our own control.
+                    unsafe {
+                        if GetWindowTextLengthW(edit) == 0 || inner.placeholder_drawn.get() {
+                            InvalidateRect(edit, null(), 1);
+                        }
+                    }
+                }
+                Some(0)
+            }
             WM_MOUSEMOVE => {
                 inner.track_leave();
                 let (x, y) = inner.point(lparam);
@@ -710,9 +1046,39 @@ unsafe extern "system" fn wndproc(
                 inner.fire_timer(wparam);
                 Some(0)
             }
+            WM_CTLCOLOREDIT => {
+                // The text box asks what colours to draw itself in.
+                let theme = Theme::for_dark(inner.dark.get());
+                let field = theme.field.over(theme.background);
+                // SAFETY: GDI calls on the DC Windows handed over. The brush
+                // is kept until the box goes or the theme changes.
+                unsafe {
+                    let dc = wparam as HDC;
+                    SetTextColor(dc, colorref(theme.text));
+                    SetBkColor(dc, colorref(field));
+                    let mut brush = inner.edit_brush.get();
+                    if brush.is_null() {
+                        brush = CreateSolidBrush(colorref(field));
+                        inner.edit_brush.set(brush);
+                    }
+                    Some(brush as LRESULT)
+                }
+            }
             WM_DPICHANGED | WM_SETTINGCHANGE => {
                 // Scale or theme may have changed: measure and draw again.
                 inner.dark.set(system_uses_dark());
+                // The text box's brush is in the old theme's colour.
+                let brush = inner.edit_brush.replace(null_mut());
+                let edit = inner.edit.get();
+                // SAFETY: a brush this panel made, and its own control.
+                unsafe {
+                    if !brush.is_null() {
+                        DeleteObject(brush);
+                    }
+                    if !edit.is_null() {
+                        InvalidateRect(edit, null(), 1);
+                    }
+                }
                 if let Some(controller) = inner.controller() {
                     controller.relayout();
                 }
@@ -738,6 +1104,104 @@ unsafe extern "system" fn wndproc(
         Some(result) => result,
         // SAFETY: the default procedure for our own window class.
         None => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+/// The text box's window procedure, standing in front of the edit control's
+/// own. It is installed by `show_text_box` and taken out again before the
+/// control is destroyed.
+unsafe extern "system" fn edit_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: called by Windows on the control's own thread. While this
+    // procedure is installed, the control's user data is its panel.
+    let Some(inner) = (unsafe { panel_for(hwnd) }) else {
+        // SAFETY: the default procedure, for a control we no longer know.
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    };
+    // SAFETY: the value SetWindowLongPtrW gave back for GWLP_WNDPROC is a
+    // window procedure or nothing, which is what WNDPROC holds.
+    let before = unsafe { std::mem::transmute::<isize, WNDPROC>(inner.edit_proc.get()) };
+
+    // A panic must never unwind into the host's message loop.
+    let handled = guard(None, || match message {
+        WM_KEYDOWN if wparam == usize::from(VK_RETURN) => {
+            inner.soon(|controller| controller.text_submitted());
+            Some(0)
+        }
+        WM_KEYDOWN if wparam == usize::from(VK_ESCAPE) => {
+            inner.soon(|controller| controller.text_cancelled());
+            Some(0)
+        }
+        // The control beeps if it is handed Return or Escape as a character.
+        WM_CHAR if wparam == 0x0D || wparam == 0x1B => Some(0),
+        // A click in the box is the one click that may take the keyboard.
+        WM_MOUSEACTIVATE => Some(MA_ACTIVATE as LRESULT),
+        WM_LBUTTONDOWN => {
+            // SAFETY: Win32 calls on our own windows.
+            unsafe {
+                let focus = GetFocus();
+                if focus != hwnd {
+                    inner.note_focus_before(focus);
+                    // The card's window is made never to come forward when
+                    // clicked, so this click has to ask for it. Windows
+                    // allows that of whoever got the last click.
+                    let card = inner.hwnd.get();
+                    if SetForegroundWindow(card) == 0 {
+                        SetActiveWindow(card);
+                    }
+                    SetFocus(hwnd);
+                }
+            }
+            None
+        }
+        WM_SETFOCUS => {
+            inner.note_focus_before(wparam as HWND);
+            if let Some(controller) = inner.controller() {
+                controller.text_focus_changed(true);
+            }
+            None
+        }
+        WM_KILLFOCUS => {
+            if let Some(controller) = inner.controller() {
+                controller.text_focus_changed(false);
+            }
+            None
+        }
+        WM_PAINT => {
+            // SAFETY: Win32 calls on our own control, and its own procedure.
+            unsafe {
+                let empty = GetWindowTextLengthW(hwnd) == 0;
+                if !empty && inner.placeholder_drawn.replace(false) {
+                    // The grey words have to go entirely, not only where
+                    // the first letters landed.
+                    InvalidateRect(hwnd, null(), 1);
+                }
+                let result = CallWindowProcW(before, hwnd, message, wparam, lparam);
+                if empty {
+                    inner.draw_placeholder(hwnd);
+                }
+                Some(result)
+            }
+        }
+        WM_NCDESTROY => {
+            // Windows is destroying the card, and this control with it.
+            // SAFETY: the control's own procedure, saved when ours went in.
+            let result = unsafe { CallWindowProcW(before, hwnd, message, wparam, lparam) };
+            inner.edit.set(null_mut());
+            inner.edit_proc.set(0);
+            inner.free_text_box_things();
+            Some(result)
+        }
+        _ => None,
+    });
+    match handled {
+        Some(result) => result,
+        // SAFETY: the control's own procedure, saved when ours went in.
+        None => unsafe { CallWindowProcW(before, hwnd, message, wparam, lparam) },
     }
 }
 
@@ -829,16 +1293,33 @@ fn colorref(c: Rgba) -> COLORREF {
 /// # Safety
 /// The caller must delete the returned font.
 unsafe fn make_font(role: FontRole, scale: f64) -> HFONT {
-    let face = wide("Segoe UI");
     let weight = if role.emphasized() {
         FW_SEMIBOLD
     } else {
         FW_NORMAL
     };
+    // SAFETY: the caller deletes the font.
+    unsafe { make_font_of(role.size(), weight, scale) }
+}
+
+/// Create the font that typed words are set in: the question's size, at
+/// ordinary weight.
+///
+/// # Safety
+/// The caller must delete the returned font.
+unsafe fn make_text_font(scale: f64) -> HFONT {
+    // SAFETY: the caller deletes the font.
+    unsafe { make_font_of(layout::QUESTION_FONT, FW_NORMAL, scale) }
+}
+
+/// # Safety
+/// The caller must delete the returned font.
+unsafe fn make_font_of(size: f64, weight: u32, scale: f64) -> HFONT {
+    let face = wide("Segoe UI");
     // SAFETY: Win32 call; a negative height asks for character height.
     unsafe {
         CreateFontW(
-            -((role.size() * scale).round() as i32),
+            -((size * scale).round() as i32),
             0,
             0,
             0,

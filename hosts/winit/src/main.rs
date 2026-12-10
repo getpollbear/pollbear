@@ -3,10 +3,11 @@
 //! Run it normally to see and click the card, or with `POLLBEAR_SELFTEST=1`
 //! to run the scripted checks and exit.
 //!
-//! It also shows a rule at work: close the first card, then click the
-//! window. The third click asks a second question.
+//! The first card asks a follow-up of anyone who picks "Bad". It also shows
+//! a rule at work: answer or close the first card, then click the window.
+//! The third click asks for a score.
 
-use pollbear::{App as BearApp, Limits, PollBear, Rule, Survey, http};
+use pollbear::{App as BearApp, FollowUp, Limits, PollBear, Rule, Survey, http};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, WindowEvent};
@@ -38,22 +39,31 @@ impl ApplicationHandler for App {
             bear.run_selftest("winit");
         } else {
             bear.on_event(|event| println!("pollbear: {event:?}"));
-            bear.show(Survey::choice(
-                "export-quality",
-                "How was that export?",
-                ["Bad", "Fine", "Good"],
-            ));
+            bear.show(
+                Survey::choice(
+                    "export-quality",
+                    "How was that export?",
+                    ["Bad", "Fine", "Good"],
+                )
+                .follow_up(
+                    FollowUp::text("What went wrong?")
+                        .after_choices([0])
+                        .placeholder("A few words"),
+                ),
+            );
 
             // A second survey, asked by a rule. A real app would keep the
             // default limits and call `remember`, so that this is asked once
             // per install and not once per run.
             bear.set_limits(Limits::none());
             bear.add_survey(
-                Survey::choice(
+                Survey::score(
                     "third-click",
-                    "Three clicks. Looking for something?",
-                    ["No", "Yes"],
+                    "Three clicks in. How likely are you to recommend this window?",
+                    0,
+                    10,
                 )
+                .labels("Not likely", "Very likely")
                 .when(Rule::on("window-clicked").from_nth(3)),
             );
         }

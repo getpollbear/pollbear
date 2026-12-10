@@ -5,14 +5,23 @@ import PollBearFFI
 /// A survey card attached to one window.
 ///
 /// The card is a small native panel pinned to the bottom-right corner of the
-/// window. It never takes keyboard focus.
+/// window. It takes the keyboard only if the person clicks into the text
+/// box of a follow-up, and gives it back when they send or skip.
 ///
 /// ```swift
 /// let bear = PollBear(window: window)             // on the main thread
 /// bear?.setApp(id: "com.example.editor", version: "1.2.0")
 /// bear?.add(
-///     .init(id: "export-quality", question: "How was that export?", options: ["Bad", "Fine", "Good"]),
+///     .init(
+///         id: "export-quality", question: "How was that export?", options: ["Bad", "Fine", "Good"],
+///         followUp: .init("What went wrong?", after: .choices([0]))),
 ///     when: .on("export-finished", fromNth: 3)
+/// )
+/// bear?.add(
+///     .score(
+///         id: "recommend", question: "How likely are you to recommend Editor?",
+///         lowLabel: "Not likely", highLabel: "Very likely"),
+///     when: .on("export-finished", fromNth: 20, installedFor: 14 * 86_400)
 /// )
 ///
 /// bear?.track("export-finished")                  // wherever it happens
@@ -23,19 +32,87 @@ import PollBearFFI
 /// method may be called from any thread. The card is removed when the last
 /// reference to this object goes away.
 public final class PollBear: @unchecked Sendable {
-    /// One thing to ask, with a row of one-click answers.
+    /// One thing to ask: a question answered with one click, and perhaps a
+    /// follow-up answered in a few words.
     public struct Survey: Sendable, Equatable {
+        /// How the question is answered.
+        public enum Answers: Sendable, Equatable {
+            /// One-click answers. Up to four short ones sit side by side;
+            /// more, or longer ones, are stacked one under another. The
+            /// card shows eight at most.
+            case choices([String])
+            /// A row of numbers to pick from, `min` to `max`: 0 to 10, or 1
+            /// to 5. A range of more than eleven numbers is cut short at
+            /// the top. The labels go under the two ends of the row.
+            case score(min: Int, max: Int, lowLabel: String?, highLabel: String?)
+        }
+
+        /// One more thing to ask once the question is answered.
+        ///
+        /// The card swaps its buttons for a small text box. The first
+        /// answer is reported as soon as it is given, so it is kept even if
+        /// the follow-up is skipped.
+        public struct FollowUp: Sendable, Equatable {
+            /// Which answers to the question bring the follow-up up.
+            public enum After: Sendable, Equatable {
+                /// Whatever was answered.
+                case anyAnswer
+                /// One of these options, by position, counting from 0.
+                case choices([Int])
+                /// A score of this or less.
+                case scoreAtMost(Int)
+                /// A score of this or more.
+                case scoreAtLeast(Int)
+            }
+
+            public var question: String
+            /// Shown in the box until something is typed.
+            public var placeholder: String?
+            public var after: After
+
+            public init(_ question: String, placeholder: String? = nil, after: After = .anyAnswer) {
+                self.question = question
+                self.placeholder = placeholder
+                self.after = after
+            }
+        }
+
         /// Your own stable name for the question. Results are grouped by it,
         /// and it is how PollBear remembers that the question has been asked,
         /// so the wording can change later without asking everyone again.
         public var id: String
         public var question: String
-        public var options: [String]
+        public var answers: Answers
+        public var followUp: FollowUp?
 
-        public init(id: String, question: String, options: [String]) {
+        public init(id: String, question: String, answers: Answers, followUp: FollowUp? = nil) {
             self.id = id
             self.question = question
-            self.options = options
+            self.answers = answers
+            self.followUp = followUp
+        }
+
+        /// A question with one-click answers.
+        public init(id: String, question: String, options: [String], followUp: FollowUp? = nil) {
+            self.init(id: id, question: question, answers: .choices(options), followUp: followUp)
+        }
+
+        /// A question answered by picking a number.
+        public static func score(
+            id: String,
+            question: String,
+            from min: Int = 0,
+            to max: Int = 10,
+            lowLabel: String? = nil,
+            highLabel: String? = nil,
+            followUp: FollowUp? = nil
+        ) -> Survey {
+            Survey(
+                id: id,
+                question: question,
+                answers: .score(min: min, max: max, lowLabel: lowLabel, highLabel: highLabel),
+                followUp: followUp
+            )
         }
     }
 
@@ -105,12 +182,36 @@ public final class PollBear: @unchecked Sendable {
         }
     }
 
+    /// What one person said to one question.
+    public struct Answer: Sendable, Equatable {
+        public enum Value: Sendable, Equatable {
+            /// The option at `index`, counting from 0, and the words on it.
+            case choice(index: Int, label: String)
+            /// The number that was picked.
+            case score(Int)
+            /// The words typed into a follow-up.
+            case text(String)
+        }
+
+        public var surveyID: String
+        /// `"q1"` for the question and `"q2"` for its follow-up.
+        public var questionID: String
+        public var value: Value
+
+        public init(surveyID: String, questionID: String, value: Value) {
+            self.surveyID = surveyID
+            self.questionID = questionID
+            self.value = value
+        }
+    }
+
     /// What happened to a card.
     public enum Event: Sendable, Equatable {
         /// The card went up, whether a rule asked for it or the app did.
         case shown(surveyID: String)
-        /// The person picked the option at `index`.
-        case answered(surveyID: String, index: Int)
+        /// The person answered the question, or its follow-up. A survey
+        /// with a follow-up can report two of these.
+        case answered(Answer)
         /// The person closed the card without answering.
         case dismissed(surveyID: String)
     }
@@ -188,9 +289,8 @@ public final class PollBear: @unchecked Sendable {
             options.again_after_seconds = max(1, Self.whole(retryAfter))
             options.again_only_if_unanswered = true
         }
-        Self.withCStrings(survey.options) { labels, count in
-            pollbear_add_survey(
-                panel, survey.id, survey.question, labels, count, rule.event, &options)
+        Self.withCSurvey(survey) { made in
+            pollbear_add_survey(panel, made, rule.event, &options)
         }
     }
 
@@ -220,8 +320,8 @@ public final class PollBear: @unchecked Sendable {
     /// Show a card now. No rule or limit is consulted, and it works while
     /// quiet, but the card still counts towards the gap between cards.
     public func show(_ survey: Survey) {
-        Self.withCStrings(survey.options) { labels, count in
-            pollbear_show(panel, survey.id, survey.question, labels, count)
+        Self.withCSurvey(survey) { made in
+            pollbear_show(panel, made)
         }
     }
 
@@ -251,20 +351,42 @@ public final class PollBear: @unchecked Sendable {
         lock.unlock()
         pollbear_on_event(
             panel,
-            { kind, surveyID, index, context in
-                guard let context, let surveyID else { return }
-                let listener = Unmanaged<Listener>.fromOpaque(context).takeUnretainedValue()
-                let id = String(cString: surveyID)
-                switch Int(kind) {
-                case Int(POLLBEAR_SHOWN): listener.handler(.shown(surveyID: id))
-                case Int(POLLBEAR_ANSWERED):
-                    listener.handler(.answered(surveyID: id, index: Int(index)))
-                case Int(POLLBEAR_DISMISSED): listener.handler(.dismissed(surveyID: id))
-                default: break  // An event from a newer PollBear than this file knows.
+            { event, context in
+                guard let context, let event = event?.pointee, let told = PollBear.event(from: event)
+                else {
+                    return
                 }
+                Unmanaged<Listener>.fromOpaque(context).takeUnretainedValue().handler(told)
             },
             listener.toOpaque()
         )
+    }
+
+    /// What the C interface reported, as an ``Event``. Nil for a kind of
+    /// event or of answer from a newer PollBear than this file knows.
+    private static func event(from event: PollBearEvent) -> Event? {
+        guard let surveyID = event.survey_id.map({ String(cString: $0) }) else { return nil }
+        switch Int(event.kind) {
+        case Int(POLLBEAR_SHOWN): return .shown(surveyID: surveyID)
+        case Int(POLLBEAR_DISMISSED): return .dismissed(surveyID: surveyID)
+        case Int(POLLBEAR_ANSWERED):
+            let value: Answer.Value
+            switch Int(event.answer) {
+            case Int(POLLBEAR_ANSWER_CHOICE):
+                value = .choice(
+                    index: Int(event.index), label: event.label.map { String(cString: $0) } ?? "")
+            case Int(POLLBEAR_ANSWER_SCORE):
+                value = .score(Int(event.score))
+            case Int(POLLBEAR_ANSWER_TEXT):
+                value = .text(event.text.map { String(cString: $0) } ?? "")
+            default:
+                return nil
+            }
+            let questionID = event.question_id.map { String(cString: $0) } ?? ""
+            return .answered(Answer(surveyID: surveyID, questionID: questionID, value: value))
+        default:
+            return nil
+        }
     }
 
     /// Send a row to a table in a Supabase project each time a card is
@@ -292,6 +414,40 @@ public final class PollBear: @unchecked Sendable {
     private static func whole(_ time: TimeInterval) -> UInt64 {
         guard time.isFinite, time > 0 else { return 0 }
         return time >= Double(UInt64.max) ? .max : UInt64(time)
+    }
+
+    /// Lend `survey` to C. The copy made for the call is released after it.
+    private static func withCSurvey(_ survey: Survey, _ body: (OpaquePointer?) -> Void) {
+        let whole = { (number: Int) in UInt32(clamping: number) }
+        let made: OpaquePointer?
+        switch survey.answers {
+        case .choices(let options):
+            made = withCStrings(options) { labels, count in
+                pollbear_survey_choice(survey.id, survey.question, labels, count)
+            }
+        case .score(let min, let max, let lowLabel, let highLabel):
+            made = pollbear_survey_score(survey.id, survey.question, whole(min), whole(max))
+            if lowLabel != nil || highLabel != nil {
+                pollbear_survey_set_score_labels(made, lowLabel, highLabel)
+            }
+        }
+        defer { pollbear_survey_free(made) }
+
+        if let followUp = survey.followUp {
+            pollbear_survey_set_follow_up(made, followUp.question, followUp.placeholder)
+            switch followUp.after {
+            case .anyAnswer:
+                break
+            case .choices(let indexes):
+                let indexes = indexes.map(whole)
+                pollbear_survey_follow_up_after_choices(made, indexes, indexes.count)
+            case .scoreAtMost(let score):
+                pollbear_survey_follow_up_after_score_at_most(made, whole(score))
+            case .scoreAtLeast(let score):
+                pollbear_survey_follow_up_after_score_at_least(made, whole(score))
+            }
+        }
+        body(made)
     }
 
     /// Lend `strings` to C as an array of C strings.

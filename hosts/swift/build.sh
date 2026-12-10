@@ -24,7 +24,24 @@ swiftc -O -parse-as-library -Xcc -DPOLLBEAR_SELFTEST \
 
 case "${1:-run}" in
     build) ;;
-    selftest) POLLBEAR_SELFTEST=1 exec "$here/build/host-swift" ;;
+    selftest)
+        # The checks print their report on standard output. This host also
+        # prints, on standard error, every event its C callback is told
+        # about. The checks click an answer and a score whether or not the
+        # host has the keyboard, so both have to have come through C.
+        log=$(mktemp)
+        status=0
+        POLLBEAR_SELFTEST=1 "$here/build/host-swift" 2>"$log" || status=$?
+        cat "$log" >&2
+        for told in "answered survey=selftest .*choice index=" "answered survey=selftest-score .*score=7"; do
+            if ! grep -q "c-event: $told" "$log"; then
+                echo "the C callback was not told: $told" >&2
+                status=1
+            fi
+        done
+        rm -f "$log"
+        exit "$status"
+        ;;
     rules)
         # The second run checks what the first one left on disk. Both keep
         # their notes in a temporary folder, which is removed afterwards.

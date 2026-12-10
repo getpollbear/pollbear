@@ -12,7 +12,7 @@ use std::ptr::NonNull;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use pollbear::{AnswerValue, App, Event, Limits, PollBear, Rule, Survey};
+use pollbear::{After, AnswerValue, App, Event, FollowUp, Limits, PollBear, Rule, Survey};
 use raw_window_handle::{AppKitWindowHandle, RawWindowHandle, Win32WindowHandle};
 
 /// Opaque handle to a card attached to one host window.
@@ -23,17 +23,54 @@ pub struct PollBearPanel {
     app: Mutex<Option<App>>,
 }
 
+/// A question for a card, being put together. Made by
+/// `pollbear_survey_choice` or `pollbear_survey_score`, and released with
+/// `pollbear_survey_free`.
+pub struct PollBearSurvey {
+    survey: Survey,
+}
+
 pub const POLLBEAR_ANSWERED: i32 = 0;
 pub const POLLBEAR_DISMISSED: i32 = 1;
 pub const POLLBEAR_SHOWN: i32 = 2;
 
-/// Called on the UI thread. `event` is `POLLBEAR_SHOWN` or
-/// `POLLBEAR_DISMISSED` (both with index -1), or `POLLBEAR_ANSWERED` (with
-/// the option's index). `survey_id` is only valid for the duration of the
-/// call.
-pub type PollBearCallback = Option<
-    unsafe extern "C" fn(event: i32, survey_id: *const c_char, index: i32, context: *mut c_void),
->;
+/// Not an answer.
+pub const POLLBEAR_ANSWER_NONE: i32 = 0;
+/// One of the options was picked: `index` and `label` say which.
+pub const POLLBEAR_ANSWER_CHOICE: i32 = 1;
+/// A number was picked: `score` says which.
+pub const POLLBEAR_ANSWER_SCORE: i32 = 2;
+/// Words were typed into a follow-up: `text` holds them.
+pub const POLLBEAR_ANSWER_TEXT: i32 = 3;
+
+/// What happened to a card, as the callback sees it. The strings are only
+/// valid for the duration of the call.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PollBearEvent {
+    /// `POLLBEAR_SHOWN`, `POLLBEAR_ANSWERED` or `POLLBEAR_DISMISSED`.
+    pub kind: i32,
+    /// One of the `POLLBEAR_ANSWER_` values. `POLLBEAR_ANSWER_NONE` unless
+    /// `kind` is `POLLBEAR_ANSWERED`.
+    pub answer: i32,
+    pub survey_id: *const c_char,
+    /// An answer only: `"q1"` for the question, `"q2"` for its follow-up.
+    /// Null otherwise.
+    pub question_id: *const c_char,
+    /// A choice only: which option, counting from 0. Otherwise -1.
+    pub index: i32,
+    /// A score only: the number that was picked. Otherwise -1.
+    pub score: i32,
+    /// A choice only: the words on the option. Null otherwise.
+    pub label: *const c_char,
+    /// Typed text only. Null otherwise.
+    pub text: *const c_char,
+}
+
+/// Called on the UI thread, with an event that is only valid for the
+/// duration of the call.
+pub type PollBearCallback =
+    Option<unsafe extern "C" fn(event: *const PollBearEvent, context: *mut c_void)>;
 
 /// When a survey may be asked on its own. Every field may be left at zero,
 /// which means: from the first time the event happens, straight away, every
@@ -124,25 +161,90 @@ unsafe fn labels_from(options: *const *const c_char, count: usize) -> Option<Vec
     )
 }
 
-/// A choice survey from C strings.
-///
-/// # Safety
-/// As [`string_from`] and [`labels_from`].
-unsafe fn survey_from(
-    survey_id: *const c_char,
-    question: *const c_char,
-    options: *const *const c_char,
-    option_count: usize,
-) -> Option<Survey> {
-    // SAFETY: per this function's contract.
-    let (survey_id, question, labels) = unsafe {
-        (
-            string_from(survey_id)?,
-            string_from(question)?,
-            labels_from(options, option_count)?,
-        )
-    };
-    Some(Survey::choice(survey_id, question, labels))
+/// `text` as a C string. A NUL in the middle would end it early, so any are
+/// left out.
+fn c_string(text: &str) -> CString {
+    CString::new(text.replace('\0', "")).unwrap_or_default()
+}
+
+/// Hand a finished survey to the caller.
+fn into_survey_handle(survey: Option<Survey>) -> *mut PollBearSurvey {
+    match survey {
+        Some(survey) => Box::into_raw(Box::new(PollBearSurvey { survey })),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// An event with its strings copied, for as long as the callback runs.
+#[derive(Debug, PartialEq, Eq)]
+struct Told {
+    kind: i32,
+    answer: i32,
+    survey_id: CString,
+    question_id: Option<CString>,
+    index: i32,
+    score: i32,
+    label: Option<CString>,
+    text: Option<CString>,
+}
+
+impl Told {
+    /// What the callback is told about `event`, or `None` for an event this
+    /// interface has no way to describe yet.
+    fn about(event: &Event) -> Option<Self> {
+        let mut told = Told {
+            kind: POLLBEAR_SHOWN,
+            answer: POLLBEAR_ANSWER_NONE,
+            survey_id: c_string(event.survey_id()),
+            question_id: None,
+            index: -1,
+            score: -1,
+            label: None,
+            text: None,
+        };
+        match event {
+            Event::Shown { .. } => {}
+            Event::Dismissed { .. } => told.kind = POLLBEAR_DISMISSED,
+            Event::Answered(answer) => {
+                told.kind = POLLBEAR_ANSWERED;
+                told.question_id = Some(c_string(&answer.question_id));
+                match &answer.value {
+                    AnswerValue::Choice { index, label } => {
+                        told.answer = POLLBEAR_ANSWER_CHOICE;
+                        told.index = i32::try_from(*index).unwrap_or(i32::MAX);
+                        told.label = Some(c_string(label));
+                    }
+                    AnswerValue::Score { score } => {
+                        told.answer = POLLBEAR_ANSWER_SCORE;
+                        told.score = i32::try_from(*score).unwrap_or(i32::MAX);
+                    }
+                    AnswerValue::Text { text } => {
+                        told.answer = POLLBEAR_ANSWER_TEXT;
+                        told.text = Some(c_string(text));
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+        Some(told)
+    }
+
+    /// The same, laid out for C. It points into `self`.
+    fn for_c(&self) -> PollBearEvent {
+        let pointer =
+            |text: &Option<CString>| text.as_ref().map_or(std::ptr::null(), |t| t.as_ptr());
+        PollBearEvent {
+            kind: self.kind,
+            answer: self.answer,
+            survey_id: self.survey_id.as_ptr(),
+            question_id: pointer(&self.question_id),
+            index: self.index,
+            score: self.score,
+            label: pointer(&self.label),
+            text: pointer(&self.text),
+        }
+    }
 }
 
 /// The rule for `event` with the settings in `options`, if any were given.
@@ -176,20 +278,6 @@ fn app_from(id: String, version: String, storage_dir: Option<String>) -> App {
     match storage_dir.filter(|dir| !dir.is_empty()) {
         Some(dir) => app.storage_dir(dir),
         None => app,
-    }
-}
-
-/// The event code and option index the C callback gets for `event`, or
-/// `None` for an event this interface has no code for yet.
-fn code_for(event: &Event) -> Option<(i32, i32)> {
-    match event {
-        Event::Shown { .. } => Some((POLLBEAR_SHOWN, -1)),
-        Event::Answered(answer) => match &answer.value {
-            AnswerValue::Choice { index, .. } => Some((POLLBEAR_ANSWERED, *index as i32)),
-            _ => None,
-        },
-        Event::Dismissed { .. } => Some((POLLBEAR_DISMISSED, -1)),
-        _ => None,
     }
 }
 
@@ -298,81 +386,280 @@ pub unsafe extern "C" fn pollbear_on_event(
         };
         let context = Context(context);
         panel.bear.on_event(move |event| {
-            let Some((kind, index)) = code_for(event) else {
+            let Some(told) = Told::about(event) else {
                 return;
             };
-            let Ok(survey_id) = CString::new(event.survey_id()) else {
-                return;
-            };
+            let event = told.for_c();
             // SAFETY: the host supplied this function pointer and context,
-            // and this closure runs on the UI thread.
-            unsafe { callback(kind, survey_id.as_ptr(), index, context.get()) };
+            // and this closure runs on the UI thread. `event` points into
+            // `told`, which outlives the call.
+            unsafe { callback(&raw const event, context.get()) };
         });
     });
 }
 
-/// Show a card now, with a row of one-click answers. No rule or limit is
-/// consulted. The strings are copied before this returns.
+/// A question with one-click answers. Up to four short ones sit side by
+/// side; more, or longer ones, are stacked. `survey_id` is your own stable
+/// name for the question. The strings are copied before this returns.
+///
+/// Returns null if `survey_id` or `question` is null, or if `options` is
+/// null with a count that is not zero. Release it with
+/// `pollbear_survey_free`.
 ///
 /// # Safety
-/// `panel` must be null or come from an attach function and not be freed.
 /// `survey_id`, `question` and each of the `option_count` entries of
-/// `options` must be NUL-terminated UTF-8.
+/// `options` must be null or NUL-terminated UTF-8.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pollbear_show(
-    panel: *mut PollBearPanel,
+pub unsafe extern "C" fn pollbear_survey_choice(
     survey_id: *const c_char,
     question: *const c_char,
     options: *const *const c_char,
     option_count: usize,
+) -> *mut PollBearSurvey {
+    guard(std::ptr::null_mut(), || {
+        // SAFETY: per this function's contract.
+        let made = unsafe {
+            match (
+                string_from(survey_id),
+                string_from(question),
+                labels_from(options, option_count),
+            ) {
+                (Some(id), Some(question), Some(labels)) => {
+                    Some(Survey::choice(id, question, labels))
+                }
+                _ => None,
+            }
+        };
+        into_survey_handle(made)
+    })
+}
+
+/// A question answered by picking a number from `min` to `max`: 0 to 10, or
+/// 1 to 5. A range of more than eleven numbers is cut short at the top.
+///
+/// Returns null if `survey_id` or `question` is null. Release it with
+/// `pollbear_survey_free`.
+///
+/// # Safety
+/// `survey_id` and `question` must be null or NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pollbear_survey_score(
+    survey_id: *const c_char,
+    question: *const c_char,
+    min: u32,
+    max: u32,
+) -> *mut PollBearSurvey {
+    guard(std::ptr::null_mut(), || {
+        // SAFETY: per this function's contract.
+        let made = unsafe {
+            match (string_from(survey_id), string_from(question)) {
+                (Some(id), Some(question)) => Some(Survey::score(id, question, min, max)),
+                _ => None,
+            }
+        };
+        into_survey_handle(made)
+    })
+}
+
+/// Put words under the two ends of a score: "Not likely" and "Very likely".
+/// Either may be null for none. Does nothing to a survey that is not a
+/// score.
+///
+/// # Safety
+/// `survey` must be null or come from a `pollbear_survey_` function and not
+/// be freed. The strings must be null or NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pollbear_survey_set_score_labels(
+    survey: *mut PollBearSurvey,
+    low: *const c_char,
+    high: *const c_char,
 ) {
     guard((), || {
         // SAFETY: per this function's contract.
-        let Some(panel) = (unsafe { panel.as_ref() }) else {
+        let Some(made) = (unsafe { survey.as_mut() }) else {
             return;
         };
         // SAFETY: per this function's contract.
-        if let Some(survey) = unsafe { survey_from(survey_id, question, options, option_count) } {
-            panel.bear.show(survey);
+        let (low, high) = unsafe { (string_from(low), string_from(high)) };
+        made.survey.question = made
+            .survey
+            .question
+            .clone()
+            .labels(low.unwrap_or_default(), high.unwrap_or_default());
+    });
+}
+
+/// Ask one more thing, answered in a few typed words, once the question is
+/// answered. `placeholder` is shown in the box until something is typed and
+/// may be null. A null `question` takes the follow-up away again.
+///
+/// The follow-up comes after any answer, unless one of the
+/// `pollbear_survey_follow_up_after_` functions is called afterwards.
+///
+/// # Safety
+/// `survey` must be null or come from a `pollbear_survey_` function and not
+/// be freed. The strings must be null or NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pollbear_survey_set_follow_up(
+    survey: *mut PollBearSurvey,
+    question: *const c_char,
+    placeholder: *const c_char,
+) {
+    guard((), || {
+        // SAFETY: per this function's contract.
+        let Some(made) = (unsafe { survey.as_mut() }) else {
+            return;
+        };
+        // SAFETY: per this function's contract.
+        let (question, placeholder) = unsafe { (string_from(question), string_from(placeholder)) };
+        made.survey.follow_up = question.map(|question| {
+            let follow_up = FollowUp::text(question);
+            match placeholder {
+                Some(placeholder) => follow_up.placeholder(placeholder),
+                None => follow_up,
+            }
+        });
+    });
+}
+
+/// Say which answers bring the follow-up of `survey` up, if it has one.
+///
+/// # Safety
+/// `survey` must be null or come from a `pollbear_survey_` function and not
+/// be freed.
+unsafe fn set_after(survey: *mut PollBearSurvey, after: After) {
+    // SAFETY: per this function's contract.
+    if let Some(made) = unsafe { survey.as_mut() }
+        && let Some(follow_up) = made.survey.follow_up.as_mut()
+    {
+        follow_up.after = after;
+    }
+}
+
+/// Ask the follow-up only after one of these options was picked, by
+/// position, counting from 0. Call it after
+/// `pollbear_survey_set_follow_up`.
+///
+/// # Safety
+/// `survey` must be null or come from a `pollbear_survey_` function and not
+/// be freed. `indexes` must be null (with `count` zero) or hold `count`
+/// numbers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pollbear_survey_follow_up_after_choices(
+    survey: *mut PollBearSurvey,
+    indexes: *const u32,
+    count: usize,
+) {
+    guard((), || {
+        if indexes.is_null() && count != 0 {
+            return;
+        }
+        let options = (0..count)
+            // SAFETY: per this function's contract.
+            .map(|i| unsafe { *indexes.add(i) } as usize)
+            .collect();
+        // SAFETY: per this function's contract.
+        unsafe { set_after(survey, After::Choices(options)) };
+    });
+}
+
+/// Ask the follow-up only after a score of `score` or less. Call it after
+/// `pollbear_survey_set_follow_up`.
+///
+/// # Safety
+/// `survey` must be null or come from a `pollbear_survey_` function and not
+/// be freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pollbear_survey_follow_up_after_score_at_most(
+    survey: *mut PollBearSurvey,
+    score: u32,
+) {
+    // SAFETY: per this function's contract.
+    guard((), || unsafe {
+        set_after(survey, After::ScoreAtMost(score))
+    });
+}
+
+/// Ask the follow-up only after a score of `score` or more. Call it after
+/// `pollbear_survey_set_follow_up`.
+///
+/// # Safety
+/// `survey` must be null or come from a `pollbear_survey_` function and not
+/// be freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pollbear_survey_follow_up_after_score_at_least(
+    survey: *mut PollBearSurvey,
+    score: u32,
+) {
+    // SAFETY: per this function's contract.
+    guard((), || unsafe {
+        set_after(survey, After::ScoreAtLeast(score))
+    });
+}
+
+/// Release a survey. The cards and rules it was handed to keep their own
+/// copies.
+///
+/// # Safety
+/// `survey` must be null or come from a `pollbear_survey_` function, and
+/// must not be used again afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pollbear_survey_free(survey: *mut PollBearSurvey) {
+    guard((), || {
+        if !survey.is_null() {
+            // SAFETY: per this function's contract; the pointer came from
+            // Box::into_raw.
+            drop(unsafe { Box::from_raw(survey) });
         }
     });
 }
 
-/// Add a survey that PollBear asks on its own: when `event` is tracked and
-/// `rule` allows it. `rule` may be null for the defaults (from the first
-/// time, once per install). A survey whose id is already known is replaced.
-/// The strings are copied before this returns.
+/// Show `survey` on a card now. No rule or limit is consulted. The survey
+/// is copied, so it can be freed or shown again afterwards.
 ///
 /// # Safety
 /// `panel` must be null or come from an attach function and not be freed.
-/// `survey_id`, `question`, `event` and each of the `option_count` entries
-/// of `options` must be NUL-terminated UTF-8. `rule` must be null or point
-/// at a `PollBearRule`.
+/// `survey` must be null or come from a `pollbear_survey_` function and not
+/// be freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pollbear_show(panel: *mut PollBearPanel, survey: *const PollBearSurvey) {
+    guard((), || {
+        // SAFETY: per this function's contract.
+        if let (Some(panel), Some(made)) = (unsafe { panel.as_ref() }, unsafe { survey.as_ref() }) {
+            panel.bear.show(made.survey.clone());
+        }
+    });
+}
+
+/// Add `survey` as one that PollBear asks on its own: when `event` is
+/// tracked and `rule` allows it. `rule` may be null for the defaults (from
+/// the first time, once per install). A survey whose id is already known is
+/// replaced. The survey and the strings are copied before this returns.
+///
+/// # Safety
+/// `panel` must be null or come from an attach function and not be freed.
+/// `survey` must be null or come from a `pollbear_survey_` function and not
+/// be freed. `event` must be null or NUL-terminated UTF-8. `rule` must be
+/// null or point at a `PollBearRule`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pollbear_add_survey(
     panel: *mut PollBearPanel,
-    survey_id: *const c_char,
-    question: *const c_char,
-    options: *const *const c_char,
-    option_count: usize,
+    survey: *const PollBearSurvey,
     event: *const c_char,
     rule: *const PollBearRule,
 ) {
     guard((), || {
         // SAFETY: per this function's contract.
-        let Some(panel) = (unsafe { panel.as_ref() }) else {
-            return;
-        };
-        // SAFETY: per this function's contract.
-        let (Some(survey), Some(event)) = (
-            unsafe { survey_from(survey_id, question, options, option_count) },
+        let (Some(panel), Some(made), Some(event)) = (
+            unsafe { panel.as_ref() },
+            unsafe { survey.as_ref() },
             unsafe { string_from(event) },
         ) else {
             return;
         };
         // SAFETY: per this function's contract.
         let rule = rule_from(event, unsafe { rule.as_ref() });
-        panel.bear.add_survey(survey.when(rule));
+        panel.bear.add_survey(made.survey.clone().when(rule));
     });
 }
 
@@ -684,30 +971,129 @@ mod tests {
         }
     }
 
-    #[test]
-    fn each_event_has_a_code_for_the_callback() {
-        use pollbear::Answer;
-        use std::time::SystemTime;
+    /// What `survey` holds, then release it.
+    fn taken(survey: *mut PollBearSurvey) -> Option<Survey> {
+        // SAFETY: the pointer is null or fresh from a `pollbear_survey_`
+        // function, and is not used after this.
+        unsafe {
+            let held = survey.as_ref().map(|made| made.survey.clone());
+            pollbear_survey_free(survey);
+            held
+        }
+    }
 
-        let shown = Event::Shown {
-            survey_id: "s".to_owned(),
-        };
-        assert_eq!(code_for(&shown), Some((POLLBEAR_SHOWN, -1)));
-        let dismissed = Event::Dismissed {
-            survey_id: "s".to_owned(),
-        };
-        assert_eq!(code_for(&dismissed), Some((POLLBEAR_DISMISSED, -1)));
-
-        let second_option = AnswerValue::Choice {
-            index: 1,
-            label: "Good".to_owned(),
-        };
-        let answered = Event::Answered(Answer::new("s", "q1", second_option, SystemTime::now()));
-        assert_eq!(code_for(&answered), Some((POLLBEAR_ANSWERED, 1)));
+    /// The text a pointer in an event leads to.
+    fn text_at(pointer: *const c_char) -> Option<String> {
+        // SAFETY: the pointers in an event are null or NUL-terminated.
+        unsafe { string_from(pointer) }
     }
 
     #[test]
-    fn a_survey_is_built_from_c_strings() {
+    fn a_showing_and_a_dismissal_carry_no_answer() {
+        for (event, kind) in [
+            (
+                Event::Shown {
+                    survey_id: "s".to_owned(),
+                },
+                POLLBEAR_SHOWN,
+            ),
+            (
+                Event::Dismissed {
+                    survey_id: "s".to_owned(),
+                },
+                POLLBEAR_DISMISSED,
+            ),
+        ] {
+            let told = Told::about(&event).unwrap();
+            let c = told.for_c();
+            assert_eq!((c.kind, c.answer, c.index, c.score), (kind, 0, -1, -1));
+            assert_eq!(text_at(c.survey_id).as_deref(), Some("s"));
+            assert!(c.question_id.is_null() && c.label.is_null() && c.text.is_null());
+        }
+    }
+
+    #[test]
+    fn each_kind_of_answer_fills_its_own_fields() {
+        use pollbear::Answer;
+        use std::time::SystemTime;
+        let answered = |question: &str, value| {
+            let event = Event::Answered(Answer::new("s", question, value, SystemTime::now()));
+            Told::about(&event).unwrap()
+        };
+
+        let told = answered(
+            "q1",
+            AnswerValue::Choice {
+                index: 1,
+                label: "Good".to_owned(),
+            },
+        );
+        let c = told.for_c();
+        assert_eq!(
+            (c.kind, c.answer, c.index, c.score),
+            (POLLBEAR_ANSWERED, POLLBEAR_ANSWER_CHOICE, 1, -1)
+        );
+        assert_eq!(text_at(c.question_id).as_deref(), Some("q1"));
+        assert_eq!(text_at(c.label).as_deref(), Some("Good"));
+        assert!(c.text.is_null());
+
+        let told = answered("q1", AnswerValue::Score { score: 7 });
+        let c = told.for_c();
+        assert_eq!(
+            (c.kind, c.answer, c.index, c.score),
+            (POLLBEAR_ANSWERED, POLLBEAR_ANSWER_SCORE, -1, 7)
+        );
+        assert!(c.label.is_null() && c.text.is_null());
+
+        // A score of zero is an answer, not a missing one.
+        let told = answered("q1", AnswerValue::Score { score: 0 });
+        assert_eq!(told.for_c().score, 0);
+
+        let told = answered(
+            "q2",
+            AnswerValue::Text {
+                text: "the audio drifted \u{1f43b}".to_owned(),
+            },
+        );
+        let c = told.for_c();
+        assert_eq!(
+            (c.kind, c.answer, c.index, c.score),
+            (POLLBEAR_ANSWERED, POLLBEAR_ANSWER_TEXT, -1, -1)
+        );
+        assert_eq!(text_at(c.question_id).as_deref(), Some("q2"));
+        assert_eq!(
+            text_at(c.text).as_deref(),
+            Some("the audio drifted \u{1f43b}")
+        );
+        assert!(c.label.is_null());
+    }
+
+    #[test]
+    fn text_with_a_nul_in_it_is_not_cut_short() {
+        assert_eq!(c_string("ab\0cd").to_str(), Ok("abcd"));
+        assert_eq!(c_string("").to_str(), Ok(""));
+    }
+
+    #[test]
+    fn the_event_is_laid_out_as_the_header_says() {
+        use std::mem::{align_of, offset_of, size_of};
+        // Two numbers, two pointers, two numbers, two pointers: nothing
+        // between them, on a 64-bit machine or a 32-bit one.
+        let pointer = size_of::<*const c_char>();
+        assert_eq!(offset_of!(PollBearEvent, kind), 0);
+        assert_eq!(offset_of!(PollBearEvent, answer), 4);
+        assert_eq!(offset_of!(PollBearEvent, survey_id), 8);
+        assert_eq!(offset_of!(PollBearEvent, question_id), 8 + pointer);
+        assert_eq!(offset_of!(PollBearEvent, index), 8 + 2 * pointer);
+        assert_eq!(offset_of!(PollBearEvent, score), 12 + 2 * pointer);
+        assert_eq!(offset_of!(PollBearEvent, label), 16 + 2 * pointer);
+        assert_eq!(offset_of!(PollBearEvent, text), 16 + 3 * pointer);
+        assert_eq!(size_of::<PollBearEvent>(), 16 + 4 * pointer);
+        assert_eq!(align_of::<PollBearEvent>(), pointer);
+    }
+
+    #[test]
+    fn a_choice_survey_is_built_from_c_strings() {
         let (id, question) = (c("export-quality"), c("How was that export?"));
         let (bad, good) = (c("Bad"), c("Good"));
         // A null entry in the middle is left out rather than read.
@@ -715,7 +1101,7 @@ mod tests {
         // SAFETY: every pointer is null or a live C string, and the count
         // matches the array.
         let survey = unsafe {
-            survey_from(
+            pollbear_survey_choice(
                 id.as_ptr(),
                 question.as_ptr(),
                 options.as_ptr(),
@@ -723,7 +1109,7 @@ mod tests {
             )
         };
         assert_eq!(
-            survey,
+            taken(survey),
             Some(Survey::choice(
                 "export-quality",
                 "How was that export?",
@@ -733,25 +1119,173 @@ mod tests {
     }
 
     #[test]
+    fn a_score_survey_carries_its_range_and_the_words_for_its_ends() {
+        let (id, question) = (c("recommend"), c("How likely are you to recommend it?"));
+        let (low, high) = (c("Not likely"), c("Very likely"));
+        // SAFETY: every pointer is a live C string or a live survey.
+        let survey = unsafe {
+            let survey = pollbear_survey_score(id.as_ptr(), question.as_ptr(), 0, 10);
+            pollbear_survey_set_score_labels(survey, low.as_ptr(), high.as_ptr());
+            survey
+        };
+        assert_eq!(
+            taken(survey),
+            Some(
+                Survey::score("recommend", "How likely are you to recommend it?", 0, 10)
+                    .labels("Not likely", "Very likely")
+            )
+        );
+
+        // Words for the ends mean nothing to a row of choices.
+        // SAFETY: as above.
+        let choice = unsafe {
+            let survey =
+                pollbear_survey_choice(id.as_ptr(), question.as_ptr(), std::ptr::null(), 0);
+            pollbear_survey_set_score_labels(survey, low.as_ptr(), high.as_ptr());
+            survey
+        };
+        assert_eq!(
+            taken(choice),
+            Some(Survey::choice(
+                "recommend",
+                "How likely are you to recommend it?",
+                Vec::<String>::new()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_follow_up_comes_after_what_it_is_told_to() {
+        let (id, question, why, hint) = (
+            c("export-quality"),
+            c("How was that export?"),
+            c("What went wrong?"),
+            c("A few words"),
+        );
+        let (bad, good) = (c("Bad"), c("Good"));
+        let options = [bad.as_ptr(), good.as_ptr()];
+        let plain = Survey::choice("export-quality", "How was that export?", ["Bad", "Good"]);
+        let make = || {
+            // SAFETY: every pointer is a live C string, and the count
+            // matches the array.
+            unsafe {
+                pollbear_survey_choice(
+                    id.as_ptr(),
+                    question.as_ptr(),
+                    options.as_ptr(),
+                    options.len(),
+                )
+            }
+        };
+
+        // SAFETY (for every block below): the survey is live until `taken`
+        // and the strings are live C strings.
+        // After any answer, with words in the empty box.
+        let survey = make();
+        unsafe { pollbear_survey_set_follow_up(survey, why.as_ptr(), hint.as_ptr()) };
+        assert_eq!(
+            taken(survey),
+            Some(
+                plain
+                    .clone()
+                    .follow_up(FollowUp::text("What went wrong?").placeholder("A few words"))
+            )
+        );
+
+        // Only after the first option.
+        let survey = make();
+        let first = [0u32];
+        unsafe {
+            pollbear_survey_set_follow_up(survey, why.as_ptr(), std::ptr::null());
+            pollbear_survey_follow_up_after_choices(survey, first.as_ptr(), first.len());
+        }
+        assert_eq!(
+            taken(survey),
+            Some(
+                plain
+                    .clone()
+                    .follow_up(FollowUp::text("What went wrong?").after_choices([0]))
+            )
+        );
+
+        // After a low score, or a high one. The later call wins.
+        let survey = make();
+        unsafe {
+            pollbear_survey_set_follow_up(survey, why.as_ptr(), std::ptr::null());
+            pollbear_survey_follow_up_after_score_at_least(survey, 9);
+            pollbear_survey_follow_up_after_score_at_most(survey, 6);
+        }
+        assert_eq!(
+            taken(survey),
+            Some(
+                plain
+                    .clone()
+                    .follow_up(FollowUp::text("What went wrong?").after_score_at_most(6))
+            )
+        );
+        let survey = make();
+        unsafe {
+            pollbear_survey_set_follow_up(survey, why.as_ptr(), std::ptr::null());
+            pollbear_survey_follow_up_after_score_at_least(survey, 9);
+        }
+        assert_eq!(
+            taken(survey),
+            Some(
+                plain
+                    .clone()
+                    .follow_up(FollowUp::text("What went wrong?").after_score_at_least(9))
+            )
+        );
+
+        // Saying when, with no follow-up to say it about, changes nothing;
+        // so does a count with no numbers to go with it; and a null
+        // question takes the follow-up away again.
+        let survey = make();
+        unsafe {
+            pollbear_survey_follow_up_after_score_at_most(survey, 6);
+            pollbear_survey_follow_up_after_choices(survey, first.as_ptr(), first.len());
+        }
+        assert_eq!(taken(survey), Some(plain.clone()));
+        let survey = make();
+        unsafe {
+            pollbear_survey_set_follow_up(survey, why.as_ptr(), std::ptr::null());
+            pollbear_survey_follow_up_after_choices(survey, std::ptr::null(), 3);
+        }
+        assert_eq!(
+            taken(survey),
+            Some(plain.clone().follow_up(FollowUp::text("What went wrong?")))
+        );
+        let survey = make();
+        unsafe {
+            pollbear_survey_set_follow_up(survey, why.as_ptr(), hint.as_ptr());
+            pollbear_survey_set_follow_up(survey, std::ptr::null(), std::ptr::null());
+        }
+        assert_eq!(taken(survey), Some(plain));
+    }
+
+    #[test]
     fn missing_strings_make_no_survey() {
         let text = c("x");
         // SAFETY: every pointer is null or a live C string.
         unsafe {
-            assert_eq!(
-                survey_from(std::ptr::null(), text.as_ptr(), std::ptr::null(), 0),
-                None
+            assert!(
+                pollbear_survey_choice(std::ptr::null(), text.as_ptr(), std::ptr::null(), 0)
+                    .is_null()
             );
-            assert_eq!(
-                survey_from(text.as_ptr(), std::ptr::null(), std::ptr::null(), 0),
-                None
+            assert!(
+                pollbear_survey_choice(text.as_ptr(), std::ptr::null(), std::ptr::null(), 0)
+                    .is_null()
             );
             // A count with no array to go with it is refused, not read.
-            assert_eq!(
-                survey_from(text.as_ptr(), text.as_ptr(), std::ptr::null(), 3),
-                None
+            assert!(
+                pollbear_survey_choice(text.as_ptr(), text.as_ptr(), std::ptr::null(), 3).is_null()
             );
+            assert!(pollbear_survey_score(std::ptr::null(), text.as_ptr(), 0, 10).is_null());
+            assert!(pollbear_survey_score(text.as_ptr(), std::ptr::null(), 0, 10).is_null());
             // No options at all is allowed.
-            assert!(survey_from(text.as_ptr(), text.as_ptr(), std::ptr::null(), 0).is_some());
+            let empty = pollbear_survey_choice(text.as_ptr(), text.as_ptr(), std::ptr::null(), 0);
+            assert!(!empty.is_null());
+            pollbear_survey_free(empty);
         }
     }
 
@@ -768,16 +1302,10 @@ mod tests {
                 std::ptr::null()
             ));
             pollbear_on_event(null, None, std::ptr::null_mut());
-            pollbear_show(null, text.as_ptr(), text.as_ptr(), std::ptr::null(), 0);
-            pollbear_add_survey(
-                null,
-                text.as_ptr(),
-                text.as_ptr(),
-                std::ptr::null(),
-                0,
-                text.as_ptr(),
-                std::ptr::null(),
-            );
+            let survey = pollbear_survey_score(text.as_ptr(), text.as_ptr(), 0, 10);
+            pollbear_show(null, survey);
+            pollbear_add_survey(null, survey, text.as_ptr(), std::ptr::null());
+            pollbear_survey_free(survey);
             pollbear_track(null, text.as_ptr());
             pollbear_set_quiet(null, true);
             pollbear_set_gap(null, 0);
@@ -785,6 +1313,21 @@ mod tests {
             assert!(!pollbear_is_visible(null));
             pollbear_hide(null);
             pollbear_free(null);
+        }
+    }
+
+    #[test]
+    fn null_surveys_are_ignored_everywhere() {
+        let text = c("x");
+        let null = std::ptr::null_mut();
+        // SAFETY: a null survey is allowed by every function's contract.
+        unsafe {
+            pollbear_survey_set_score_labels(null, text.as_ptr(), text.as_ptr());
+            pollbear_survey_set_follow_up(null, text.as_ptr(), text.as_ptr());
+            pollbear_survey_follow_up_after_choices(null, std::ptr::null(), 0);
+            pollbear_survey_follow_up_after_score_at_most(null, 6);
+            pollbear_survey_follow_up_after_score_at_least(null, 9);
+            pollbear_survey_free(null);
         }
     }
 }

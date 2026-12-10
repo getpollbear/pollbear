@@ -2,7 +2,8 @@
 //!
 //! A small card, drawn in its own native panel, sits pinned to the
 //! bottom-right corner of a host window. It does not use the host's UI
-//! toolkit and never takes keyboard focus.
+//! toolkit, and it takes the keyboard only if the person clicks into the
+//! text box of a follow-up.
 //!
 //! ```no_run
 //! # fn demo(window: &impl raw_window_handle::HasWindowHandle) -> Result<(), pollbear::Error> {
@@ -25,6 +26,25 @@
 //! [`PollBear::attach`] must be called on the UI thread (the main thread on
 //! macOS), because that is the only place a window handle is valid. The
 //! handle it returns can be cloned and used from any thread.
+//!
+//! # What it can ask
+//!
+//! A [`Survey`] is one question answered with one click: a few choices, or
+//! a score. A [`FollowUp`] asks one more thing, answered in a few typed
+//! words, of whoever gave the answers you name.
+//!
+//! ```
+//! use pollbear::{FollowUp, Survey};
+//!
+//! let recommend = Survey::score("recommend", "How likely are you to recommend Editor?", 0, 10)
+//!     .labels("Not likely", "Very likely")
+//!     .follow_up(FollowUp::text("What is the main reason?").after_score_at_most(6));
+//! # assert!(recommend.follow_up.is_some());
+//! ```
+//!
+//! The first answer is reported as soon as it is clicked. What is typed
+//! into the follow-up arrives as a second [`Event::Answered`], whose
+//! [`AnswerValue`] is `Text`.
 //!
 //! # Letting PollBear pick the moment
 //!
@@ -63,6 +83,8 @@ mod json;
 mod layout;
 mod memory;
 mod paint;
+#[cfg(any(all(windows, feature = "selftest"), test))]
+mod png;
 mod random;
 mod rules;
 #[cfg(feature = "selftest")]
@@ -96,7 +118,9 @@ use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle};
 pub use app::App;
 use controller::{Controller, Flags};
 pub use rules::{Limits, Rule, days};
-pub use survey::{Answer, AnswerValue, Event, Question, QuestionKind, Sink, Source, Survey};
+pub use survey::{
+    After, Answer, AnswerValue, Event, FollowUp, Question, QuestionKind, Sink, Source, Survey,
+};
 
 #[derive(Debug)]
 pub enum Error {

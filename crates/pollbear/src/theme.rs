@@ -6,8 +6,7 @@ pub(crate) struct Rgba(pub f64, pub f64, pub f64, pub f64);
 
 impl Rgba {
     /// Flatten this colour onto an opaque background. For renderers that
-    /// cannot blend.
-    #[allow(dead_code)]
+    /// cannot blend, and for a shape that must hide what is under it.
     pub fn over(self, bg: Rgba) -> Rgba {
         let a = self.3;
         Rgba(
@@ -29,6 +28,11 @@ pub(crate) struct Theme {
     pub button_hover: Rgba,
     pub button_pressed: Rgba,
     pub success: Rgba,
+    /// The inside of the text box.
+    pub field: Rgba,
+    /// The edge of the text box, at rest and while it has the keyboard.
+    pub field_border: Rgba,
+    pub accent: Rgba,
 }
 
 impl Theme {
@@ -46,6 +50,9 @@ impl Theme {
             button_hover: Rgba(0.0, 0.0, 0.0, 0.095),
             button_pressed: Rgba(0.0, 0.0, 0.0, 0.15),
             success: Rgba(0.13, 0.59, 0.33, 1.0),
+            field: Rgba(0.0, 0.0, 0.0, 0.03),
+            field_border: Rgba(0.0, 0.0, 0.0, 0.18),
+            accent: Rgba(0.04, 0.45, 0.93, 1.0),
         }
     }
 
@@ -59,6 +66,9 @@ impl Theme {
             button_hover: Rgba(1.0, 1.0, 1.0, 0.13),
             button_pressed: Rgba(1.0, 1.0, 1.0, 0.19),
             success: Rgba(0.36, 0.79, 0.52, 1.0),
+            field: Rgba(0.0, 0.0, 0.0, 0.22),
+            field_border: Rgba(1.0, 1.0, 1.0, 0.20),
+            accent: Rgba(0.33, 0.62, 1.0, 1.0),
         }
     }
 }

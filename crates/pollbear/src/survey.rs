@@ -19,6 +19,8 @@ use crate::rules::Rule;
 pub struct Survey {
     pub id: String,
     pub question: Question,
+    /// One more thing to ask once the question is answered.
+    pub follow_up: Option<FollowUp>,
     /// When PollBear may ask this on its own. Without a rule the survey is
     /// only ever shown when the app says so.
     pub rule: Option<Rule>,
@@ -29,6 +31,7 @@ impl Survey {
         Self {
             id: id.into(),
             question,
+            follow_up: None,
             rule: None,
         }
     }
@@ -47,7 +50,7 @@ impl Survey {
         self
     }
 
-    /// A question with a row of one-click answers.
+    /// A question with one-click answers. See [`Question::choice`].
     ///
     /// ```
     /// use pollbear::Survey;
@@ -61,6 +64,43 @@ impl Survey {
     {
         Self::new(id, Question::choice(text, options))
     }
+
+    /// A question answered with a number, from `min` to `max`. See
+    /// [`Question::score`].
+    ///
+    /// ```
+    /// use pollbear::{Question, Survey};
+    /// let survey = Survey::new(
+    ///     "recommend",
+    ///     Question::score("How likely are you to recommend Editor?", 0, 10)
+    ///         .labels("Not likely", "Very likely"),
+    /// );
+    /// assert_eq!(survey, Survey::score("recommend", "How likely are you to recommend Editor?", 0, 10)
+    ///     .labels("Not likely", "Very likely"));
+    /// ```
+    pub fn score(id: impl Into<String>, text: impl Into<String>, min: u32, max: u32) -> Self {
+        Self::new(id, Question::score(text, min, max))
+    }
+
+    /// Words for the two ends of a score. See [`Question::labels`].
+    pub fn labels(mut self, low: impl Into<String>, high: impl Into<String>) -> Self {
+        self.question = self.question.labels(low, high);
+        self
+    }
+
+    /// Ask one more thing, in words, once the question is answered.
+    ///
+    /// ```
+    /// use pollbear::{FollowUp, Survey};
+    /// let survey = Survey::choice("export-quality", "How was that export?", ["Bad", "Fine", "Good"])
+    ///     // Only someone who picked "Bad" is asked why.
+    ///     .follow_up(FollowUp::text("What went wrong?").after_choices([0]));
+    /// assert!(survey.follow_up.is_some());
+    /// ```
+    pub fn follow_up(mut self, follow_up: FollowUp) -> Self {
+        self.follow_up = Some(follow_up);
+        self
+    }
 }
 
 /// The question on the card.
@@ -73,8 +113,16 @@ pub struct Question {
     pub kind: QuestionKind,
 }
 
+/// The most numbers a score can offer: 0 to 10.
+const MAX_SCORE_STEPS: u32 = 10;
+/// The highest number a score can be. The table the answers go to holds the
+/// same line (`supabase/setup.sql`).
+const MAX_SCORE: u32 = 1000;
+
 impl Question {
-    /// A row of one-click answers.
+    /// One-click answers. Up to four short ones sit side by side; more than
+    /// that, or longer ones, are stacked one under another. The card shows
+    /// the first eight.
     pub fn choice<I, S>(text: impl Into<String>, options: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -89,15 +137,68 @@ impl Question {
         }
     }
 
+    /// A row of numbers to pick from, `min` to `max`: 0 to 10, or 1 to 5.
+    /// A range of more than eleven numbers is cut short at the top, and no
+    /// number is higher than 1000.
+    pub fn score(text: impl Into<String>, min: u32, max: u32) -> Self {
+        let (min, max) = if max >= min { (min, max) } else { (max, min) };
+        let min = min.min(MAX_SCORE - 1);
+        let max = max.clamp(min + 1, (min + MAX_SCORE_STEPS).min(MAX_SCORE));
+        Self {
+            id: "q1".to_owned(),
+            text: text.into(),
+            kind: QuestionKind::Score {
+                min,
+                max,
+                low_label: None,
+                high_label: None,
+            },
+        }
+    }
+
+    /// Words for the two ends of a score, shown under the row: "Not likely"
+    /// and "Very likely". An empty one leaves that end bare. Does nothing
+    /// to other kinds of question.
+    pub fn labels(mut self, low: impl Into<String>, high: impl Into<String>) -> Self {
+        if let QuestionKind::Score {
+            low_label,
+            high_label,
+            ..
+        } = &mut self.kind
+        {
+            let words = |label: String| Some(label).filter(|label| !label.trim().is_empty());
+            *low_label = words(low.into());
+            *high_label = words(high.into());
+        }
+        self
+    }
+
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = id.into();
         self
     }
 
-    /// The one-click answers, if this question has them.
-    pub(crate) fn options(&self) -> &[String] {
+    /// What is written on each thing that can be clicked, in order.
+    pub(crate) fn button_labels(&self) -> Vec<String> {
         match &self.kind {
-            QuestionKind::Choice { options } => options,
+            QuestionKind::Choice { options } => options.clone(),
+            QuestionKind::Score { min, max, .. } => (*min..=*max).map(|n| n.to_string()).collect(),
+        }
+    }
+
+    /// The answer that clicking button `index` gives.
+    pub(crate) fn answer_at(&self, index: usize) -> Option<AnswerValue> {
+        match &self.kind {
+            QuestionKind::Choice { options } => {
+                options.get(index).map(|label| AnswerValue::Choice {
+                    index,
+                    label: label.clone(),
+                })
+            }
+            QuestionKind::Score { min, max, .. } => {
+                let score = min.checked_add(u32::try_from(index).ok()?)?;
+                (score <= *max).then_some(AnswerValue::Score { score })
+            }
         }
     }
 }
@@ -105,8 +206,102 @@ impl Question {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum QuestionKind {
-    /// A row of one-click answers.
+    /// One-click answers, in a row or stacked.
     Choice { options: Vec<String> },
+    /// A row of numbers, `min` to `max`, with optional words for each end.
+    #[non_exhaustive]
+    Score {
+        min: u32,
+        max: u32,
+        low_label: Option<String>,
+        high_label: Option<String>,
+    },
+}
+
+/// One more thing to ask once the question is answered: a few words, typed.
+///
+/// The card swaps its buttons for a small text box. It takes the keyboard
+/// only when the person clicks into it, and gives it back when they send,
+/// skip or close. The first answer is reported as soon as it is given, so
+/// it is kept even if the follow-up is skipped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FollowUp {
+    /// Stable within its survey. Defaults to `"q2"`.
+    pub id: String,
+    /// What to ask.
+    pub text: String,
+    /// Shown in the box until something is typed.
+    pub placeholder: Option<String>,
+    /// Which answers bring it up.
+    pub after: After,
+}
+
+/// Which answers to the first question bring up a [`FollowUp`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum After {
+    /// Whatever was answered.
+    AnyAnswer,
+    /// One of these options, by position, counting from zero.
+    Choices(Vec<usize>),
+    /// A score of this or less.
+    ScoreAtMost(u32),
+    /// A score of this or more.
+    ScoreAtLeast(u32),
+}
+
+impl FollowUp {
+    /// Ask `text` and take a few typed words for an answer.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            id: "q2".to_owned(),
+            text: text.into(),
+            placeholder: None,
+            after: After::AnyAnswer,
+        }
+    }
+
+    /// Only after one of these options was picked, by position, counting
+    /// from zero.
+    pub fn after_choices(mut self, options: impl IntoIterator<Item = usize>) -> Self {
+        self.after = After::Choices(options.into_iter().collect());
+        self
+    }
+
+    /// Only after a score of `score` or less.
+    pub fn after_score_at_most(mut self, score: u32) -> Self {
+        self.after = After::ScoreAtMost(score);
+        self
+    }
+
+    /// Only after a score of `score` or more.
+    pub fn after_score_at_least(mut self, score: u32) -> Self {
+        self.after = After::ScoreAtLeast(score);
+        self
+    }
+
+    /// Show this in the box until something is typed.
+    pub fn placeholder(mut self, placeholder: impl Into<String>) -> Self {
+        self.placeholder = Some(placeholder.into());
+        self
+    }
+
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = id.into();
+        self
+    }
+
+    /// Whether `answer` to the first question brings this up.
+    pub(crate) fn follows(&self, answer: &AnswerValue) -> bool {
+        match (&self.after, answer) {
+            (After::AnyAnswer, _) => true,
+            (After::Choices(options), AnswerValue::Choice { index, .. }) => options.contains(index),
+            (After::ScoreAtMost(most), AnswerValue::Score { score }) => score <= most,
+            (After::ScoreAtLeast(least), AnswerValue::Score { score }) => score >= least,
+            _ => false,
+        }
+    }
 }
 
 /// What one person said to one question.
@@ -151,6 +346,10 @@ impl Answer {
 pub enum AnswerValue {
     /// The option at `index` of a [`QuestionKind::Choice`].
     Choice { index: usize, label: String },
+    /// The number picked from a [`QuestionKind::Score`].
+    Score { score: u32 },
+    /// The words typed into a [`FollowUp`].
+    Text { text: String },
 }
 
 /// What happened to a card.
@@ -219,8 +418,117 @@ mod tests {
     fn choice_builds_a_question_with_a_default_id() {
         let survey = Survey::choice("export-quality", "How was that export?", ["Bad", "Good"]);
         assert_eq!(survey.question.id, "q1");
-        assert_eq!(survey.question.options(), ["Bad", "Good"]);
+        assert_eq!(survey.question.button_labels(), ["Bad", "Good"]);
+        assert_eq!(
+            survey.question.answer_at(1),
+            Some(AnswerValue::Choice {
+                index: 1,
+                label: "Good".to_owned()
+            })
+        );
+        assert_eq!(survey.question.answer_at(2), None);
         assert_eq!(survey.question.with_id("first").id, "first");
+    }
+
+    #[test]
+    fn a_score_offers_every_number_in_its_range() {
+        let question = Question::score("How likely?", 0, 10);
+        assert_eq!(question.button_labels().len(), 11);
+        assert_eq!(question.button_labels()[0], "0");
+        assert_eq!(question.button_labels()[10], "10");
+        assert_eq!(question.answer_at(7), Some(AnswerValue::Score { score: 7 }));
+        assert_eq!(question.answer_at(11), None);
+
+        // A score that does not start at zero answers with the number shown.
+        let stars = Question::score("How was it?", 1, 5);
+        assert_eq!(stars.button_labels(), ["1", "2", "3", "4", "5"]);
+        assert_eq!(stars.answer_at(0), Some(AnswerValue::Score { score: 1 }));
+        assert_eq!(stars.answer_at(4), Some(AnswerValue::Score { score: 5 }));
+    }
+
+    #[test]
+    fn a_score_range_is_put_in_order_and_kept_small() {
+        let backwards = Question::score("?", 5, 1);
+        assert_eq!(backwards.button_labels(), ["1", "2", "3", "4", "5"]);
+        let too_long = Question::score("?", 0, 100);
+        assert_eq!(too_long.button_labels().len(), 11);
+        let single = Question::score("?", 3, 3);
+        assert_eq!(single.button_labels(), ["3", "4"]);
+        // No number goes past 1000, which is as high as the table goes.
+        let at_the_top = Question::score("?", u32::MAX, u32::MAX);
+        assert_eq!(at_the_top.button_labels(), ["999", "1000"]);
+        let near_the_top = Question::score("?", 995, 2000);
+        assert_eq!(near_the_top.button_labels().len(), 6);
+        assert_eq!(
+            near_the_top.answer_at(5),
+            Some(AnswerValue::Score { score: 1000 })
+        );
+    }
+
+    #[test]
+    fn labels_belong_to_scores_only() {
+        let score = Question::score("How likely?", 0, 10).labels("Not likely", "Very likely");
+        assert!(matches!(
+            &score.kind,
+            QuestionKind::Score { low_label: Some(low), high_label: Some(high), .. }
+                if low == "Not likely" && high == "Very likely"
+        ));
+        let choice = Question::choice("A?", ["Yes", "No"]);
+        assert_eq!(choice.clone().labels("x", "y"), choice);
+
+        // An empty label is no label, so the card keeps no room for it.
+        let bare = Question::score("How likely?", 0, 10);
+        assert_eq!(bare.clone().labels("", "  "), bare);
+        assert!(matches!(
+            &bare.labels("Bad", "").kind,
+            QuestionKind::Score { low_label: Some(low), high_label: None, .. } if low == "Bad"
+        ));
+    }
+
+    #[test]
+    fn a_follow_up_comes_after_the_answers_it_names() {
+        let bad = AnswerValue::Choice {
+            index: 0,
+            label: "Bad".to_owned(),
+        };
+        let good = AnswerValue::Choice {
+            index: 2,
+            label: "Good".to_owned(),
+        };
+        let low = AnswerValue::Score { score: 3 };
+        let high = AnswerValue::Score { score: 9 };
+
+        let always = FollowUp::text("Why?");
+        assert!(always.follows(&bad) && always.follows(&high));
+        assert_eq!(always.id, "q2");
+
+        let after_bad = FollowUp::text("What went wrong?").after_choices([0]);
+        assert!(after_bad.follows(&bad));
+        assert!(!after_bad.follows(&good));
+        // A rule about options says nothing about a score.
+        assert!(!after_bad.follows(&low));
+
+        let detractors = FollowUp::text("What would make it better?").after_score_at_most(6);
+        assert!(detractors.follows(&low));
+        assert!(detractors.follows(&AnswerValue::Score { score: 6 }));
+        assert!(!detractors.follows(&high));
+        assert!(!detractors.follows(&bad));
+
+        let promoters = FollowUp::text("What do you like most?").after_score_at_least(9);
+        assert!(promoters.follows(&high));
+        assert!(!promoters.follows(&low));
+    }
+
+    #[test]
+    fn a_survey_carries_its_follow_up() {
+        let survey = Survey::choice("s", "A?", ["Yes", "No"]).follow_up(
+            FollowUp::text("Why?")
+                .placeholder("A few words")
+                .with_id("why"),
+        );
+        let follow_up = survey.follow_up.expect("set above");
+        assert_eq!(follow_up.id, "why");
+        assert_eq!(follow_up.placeholder.as_deref(), Some("A few words"));
     }
 
     #[test]

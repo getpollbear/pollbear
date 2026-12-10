@@ -9,7 +9,7 @@ publish.workspace = true
 [features]
 # The scripted checks the example hosts run. It can move and resize the host
 # window and exits the process when done, so it is off unless asked for.
-selftest = []
+selftest = ["windows-sys/Win32_Storage_Xps"]
 # Sending answers to a webhook or a Supabase table, through the operating
 # system's own networking. Adds no third-party crates.
 http = [
@@ -35,7 +35,9 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSAttributedString",
     "NSBezierPath",
     "NSBitmapImageRep",
+    "NSCell",
     "NSColor",
+    "NSControl",
     "NSEvent",
     "NSFont",
     "NSFontDescriptor",
@@ -48,6 +50,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSScreen",
     "NSStringDrawing",
     "NSText",
+    "NSTextField",
     "NSTrackingArea",
     "NSView",
     "NSWindow",

@@ -4,9 +4,11 @@ import XCTest
 import PollBearKit
 
 /// These drive the real library through the Swift wrapper, against a real
-/// window. They cannot click the card, so what a click does is left to
-/// PollBear's own tests; what is checked here is that Swift's strings,
-/// rules, closures and lifetimes arrive on the other side intact.
+/// window. What is checked here is that Swift's strings, rules, closures and
+/// lifetimes arrive on the other side intact, and that what a click on the
+/// card reports comes back as the right Swift value. The clicks are mouse
+/// events handed straight to the card's window, so they need neither the
+/// pointer nor the screen.
 @MainActor
 final class PollBearKitTests: XCTestCase {
     private var window: NSWindow!
@@ -40,6 +42,53 @@ final class PollBearKitTests: XCTestCase {
 
     private func survey(_ id: String) -> PollBear.Survey {
         .init(id: id, question: "A question?", options: ["No", "Yes"])
+    }
+
+    /// "How was that export?", with a follow-up for anyone who says "Bad".
+    private func exportSurvey() -> PollBear.Survey {
+        .init(
+            id: "export-quality", question: "How was that export?", options: ["Bad", "Fine", "Good"],
+            followUp: .init("What went wrong?", placeholder: "A few words", after: .choices([0])))
+    }
+
+    /// The card: the one window PollBear hangs on the test's window.
+    private func card() throws -> NSWindow {
+        try XCTUnwrap(window.childWindows?.first, "no card is up")
+    }
+
+    /// The follow-up's text box, while one is up.
+    private func textBox() throws -> NSTextField? {
+        try card().contentView?.subviews.compactMap { $0 as? NSTextField }.first
+    }
+
+    /// Click the card at a point measured from its bottom-left corner.
+    ///
+    /// Where things are comes from the card's layout
+    /// (`crates/pollbear/src/layout.rs`): the card is 300 wide with 14 clear
+    /// at each side, and its bottom row starts 12 above the bottom edge.
+    private func click(x: CGFloat, y: CGFloat) throws {
+        let card = try card()
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(
+                NSEvent.mouseEvent(
+                    with: type,
+                    location: NSPoint(x: x, y: y),
+                    modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: card.windowNumber,
+                    context: nil,
+                    eventNumber: 0,
+                    clickCount: 1,
+                    pressure: type == .leftMouseDown ? 1 : 0
+                ))
+            card.sendEvent(event)
+        }
+    }
+
+    /// The middle of answer `index` in a row of `count` answers.
+    private func answer(_ index: Int, of count: Int, gap: CGFloat = 6) -> CGFloat {
+        let width = (272 - gap * CGFloat(count - 1)) / CGFloat(count)
+        return 14 + (width + gap) * CGFloat(index) + width / 2
     }
 
     /// A card that remembers in this test's folder and has no gap to wait out.
@@ -183,6 +232,140 @@ final class PollBearKitTests: XCTestCase {
         bear.forget()
         bear.track("launch")
         XCTAssertTrue(bear.isVisible)
+    }
+
+    func testClickingAnAnswerReportsWhichOne() throws {
+        let bear = try XCTUnwrap(PollBear(window: window))
+        var events: [PollBear.Event] = []
+        bear.onEvent { events.append($0) }
+        bear.show(survey("pick"))
+        spin()
+
+        // A row of answers is 30 high.
+        try click(x: answer(1, of: 2), y: 27)
+        XCTAssertEqual(
+            events,
+            [
+                .shown(surveyID: "pick"),
+                .answered(.init(surveyID: "pick", questionID: "q1", value: .choice(index: 1, label: "Yes"))),
+            ])
+    }
+
+    func testAScoreReportsTheNumberPicked() throws {
+        let bear = try XCTUnwrap(PollBear(window: window))
+        var events: [PollBear.Event] = []
+        bear.onEvent { events.append($0) }
+
+        // Eleven numbers, 28 high, set closer together than answers are.
+        bear.show(.score(id: "recommend", question: "How likely are you to recommend it?"))
+        spin()
+        try click(x: answer(7, of: 11, gap: 3), y: 26)
+        XCTAssertEqual(
+            events.last,
+            .answered(.init(surveyID: "recommend", questionID: "q1", value: .score(7))))
+
+        // A score that starts at 1 reports the number shown, not its place
+        // in the row. Words under the ends lift the row by 19.
+        bear.show(
+            .score(
+                id: "stars", question: "How was it?", from: 1, to: 5,
+                lowLabel: "Poor", highLabel: "Great"))
+        spin()
+        try click(x: answer(3, of: 5), y: 26 + 19)
+        XCTAssertEqual(
+            events.last,
+            .answered(.init(surveyID: "stars", questionID: "q1", value: .score(4))))
+    }
+
+    func testAFollowUpTakesWhatWasTyped() throws {
+        let bear = try XCTUnwrap(PollBear(window: window))
+        var events: [PollBear.Event] = []
+        bear.onEvent { events.append($0) }
+        bear.show(exportSurvey())
+        spin()
+        XCTAssertNil(try textBox(), "the text box waits for the first answer")
+
+        try click(x: answer(0, of: 3), y: 27)
+        // The first answer is reported straight away, before anything is typed.
+        XCTAssertEqual(
+            events.last,
+            .answered(.init(surveyID: "export-quality", questionID: "q1", value: .choice(index: 0, label: "Bad"))))
+        let box = try XCTUnwrap(try textBox(), "the follow-up puts up a text box")
+        XCTAssertEqual(box.placeholderString, "A few words")
+        XCTAssertTrue(bear.isVisible)
+
+        // Send is 58 wide and 26 high, at the right of the bottom row.
+        box.stringValue = "  the audio drifted \u{1f43b}  "
+        try click(x: 300 - 14 - 29, y: 25)
+        XCTAssertEqual(
+            events.last,
+            .answered(
+                .init(surveyID: "export-quality", questionID: "q2", value: .text("the audio drifted \u{1f43b}"))))
+        XCTAssertEqual(events.count, 3)
+        XCTAssertNil(try textBox(), "the text box goes once its text is sent")
+    }
+
+    func testAFollowUpOnlyComesAfterTheAnswersItNames() throws {
+        let bear = try XCTUnwrap(PollBear(window: window))
+        var events: [PollBear.Event] = []
+        bear.onEvent { events.append($0) }
+        bear.show(exportSurvey())
+        spin()
+
+        try click(x: answer(2, of: 3), y: 27)
+        XCTAssertEqual(
+            events.last,
+            .answered(.init(surveyID: "export-quality", questionID: "q1", value: .choice(index: 2, label: "Good"))))
+        XCTAssertNil(try textBox())
+    }
+
+    func testSkippingAFollowUpReportsNothingMore() throws {
+        let bear = try XCTUnwrap(PollBear(window: window))
+        var events: [PollBear.Event] = []
+        bear.onEvent { events.append($0) }
+        bear.show(exportSurvey())
+        spin()
+        try click(x: answer(0, of: 3), y: 27)
+        let box = try XCTUnwrap(try textBox())
+        box.stringValue = "half a thought"
+
+        // Skip is 52 wide, 6 to the left of Send.
+        try click(x: 300 - 14 - 58 - 6 - 26, y: 25)
+        XCTAssertEqual(events.count, 2, "the showing and the first answer, and no more")
+        XCTAssertNil(try textBox())
+
+        // Sending an empty box says nothing either.
+        bear.show(exportSurvey())
+        spin()
+        try click(x: answer(0, of: 3), y: 27)
+        let before = events.count
+        try click(x: 300 - 14 - 29, y: 25)
+        XCTAssertEqual(events.count, before)
+    }
+
+    func testALowScoreIsAskedWhyAndAHighOneIsNot() throws {
+        let bear = try XCTUnwrap(PollBear(window: window))
+        let recommend = PollBear.Survey.score(
+            id: "recommend", question: "How likely are you to recommend it?",
+            followUp: .init("What is the main reason?", after: .scoreAtMost(6)))
+
+        bear.show(recommend)
+        spin()
+        try click(x: answer(3, of: 11, gap: 3), y: 26)
+        XCTAssertNotNil(try textBox(), "a score of 3 is asked why")
+
+        bear.show(recommend)
+        spin()
+        try click(x: answer(9, of: 11, gap: 3), y: 26)
+        XCTAssertNil(try textBox(), "a score of 9 is not")
+
+        let delighted = PollBear.Survey.score(
+            id: "delighted", question: "How likely are you to recommend it?",
+            followUp: .init("What do you like most?", after: .scoreAtLeast(9)))
+        bear.show(delighted)
+        spin()
+        try click(x: answer(10, of: 11, gap: 3), y: 26)
+        XCTAssertNotNil(try textBox(), "a score of 10 is asked what they like")
     }
 
     func testNamesOutsideASCIIArriveWhole() throws {

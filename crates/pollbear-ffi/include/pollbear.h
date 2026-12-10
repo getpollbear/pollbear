@@ -18,19 +18,47 @@ extern "C" {
 /* A card attached to one host window. */
 typedef struct PollBearPanel PollBearPanel;
 
+/* A question for a card. Make one with pollbear_survey_choice or
+ * pollbear_survey_score, add to it if you like, hand it to pollbear_show or
+ * pollbear_add_survey (both copy it), and release it with
+ * pollbear_survey_free. */
+typedef struct PollBearSurvey PollBearSurvey;
+
+/* What happened to a card. */
 enum {
-    POLLBEAR_ANSWERED = 0,  /* index is the option that was picked */
-    POLLBEAR_DISMISSED = 1, /* the card was closed unanswered; index is -1 */
-    POLLBEAR_SHOWN = 2,     /* a card went up; index is -1 */
+    POLLBEAR_ANSWERED = 0,  /* a question was answered; see answer */
+    POLLBEAR_DISMISSED = 1, /* the card was closed unanswered */
+    POLLBEAR_SHOWN = 2,     /* a card went up */
 };
 
+/* Which kind of answer an event carries. */
+enum {
+    POLLBEAR_ANSWER_NONE = 0,   /* the event is not an answer */
+    POLLBEAR_ANSWER_CHOICE = 1, /* an option was picked: index and label */
+    POLLBEAR_ANSWER_SCORE = 2,  /* a number was picked: score */
+    POLLBEAR_ANSWER_TEXT = 3,   /* words were typed into a follow-up: text */
+};
+
+/* An event, as the callback sees it. The strings are only valid during the
+ * call. More fields may be added at the end, so read it through the pointer
+ * you are given and do not keep a copy. */
+typedef struct PollBearEvent {
+    int32_t kind;            /* POLLBEAR_SHOWN, _ANSWERED or _DISMISSED */
+    int32_t answer;          /* POLLBEAR_ANSWER_...; _NONE unless answered */
+    const char *survey_id;
+    /* An answer only: "q1" for the question and "q2" for its follow-up.
+     * NULL otherwise. */
+    const char *question_id;
+    int32_t index;           /* a choice: which option, from 0. Otherwise -1 */
+    int32_t score;           /* a score: the number picked. Otherwise -1 */
+    const char *label;       /* a choice: the words on the option, or NULL */
+    const char *text;        /* typed text, or NULL */
+} PollBearEvent;
+
 /* Called on the UI thread, and never from inside one of your own calls into
- * PollBear. survey_id is only valid during the call. Ignore event values you
- * do not know: more may be added. */
-typedef void (*PollBearCallback)(int32_t event,
-                                 const char *survey_id,
-                                 int32_t index,
-                                 void *context);
+ * PollBear. Ignore kinds of event and of answer that you do not know: more
+ * may be added. */
+typedef void (*PollBearCallback)(const PollBearEvent *event, void *context);
 
 /* Attach to the window that contains ns_view (an NSView *). NULL on failure. */
 PollBearPanel *pollbear_attach_ns_view(void *ns_view);
@@ -59,14 +87,61 @@ bool pollbear_set_app(PollBearPanel *panel,
  * panel. */
 void pollbear_on_event(PollBearPanel *panel, PollBearCallback callback, void *context);
 
-/* Show a card now, with a row of one-click answers. survey_id is your own
- * stable name for the question; results are grouped by it. No rule or limit
- * is consulted, but the card counts towards the gap between cards. */
-void pollbear_show(PollBearPanel *panel,
-                   const char *survey_id,
-                   const char *question,
-                   const char *const *options,
-                   size_t option_count);
+/* ---- Questions ---------------------------------------------------------- */
+
+/* A question with one-click answers. Up to four short ones sit side by
+ * side; more, or longer ones, are stacked one under another (eight at most).
+ * survey_id is your own stable name for the question; results are grouped
+ * by it. NULL if survey_id or question is NULL. */
+PollBearSurvey *pollbear_survey_choice(const char *survey_id,
+                                       const char *question,
+                                       const char *const *options,
+                                       size_t option_count);
+
+/* A question answered by picking a number from min to max: 0 to 10, or 1 to
+ * 5. A range of more than eleven numbers is cut short at the top. NULL if
+ * survey_id or question is NULL. */
+PollBearSurvey *pollbear_survey_score(const char *survey_id,
+                                      const char *question,
+                                      uint32_t min,
+                                      uint32_t max);
+
+/* Put words under the two ends of a score: "Not likely" and "Very likely".
+ * Either may be NULL for none. */
+void pollbear_survey_set_score_labels(PollBearSurvey *survey,
+                                      const char *low,
+                                      const char *high);
+
+/* Ask one more thing, answered in a few typed words, once the question is
+ * answered. The card swaps its buttons for a small text box, which takes the
+ * keyboard only when the person clicks into it and gives it back when they
+ * send or skip. placeholder is shown in the box until something is typed and
+ * may be NULL. A NULL question takes the follow-up away again.
+ *
+ * The first answer is reported as soon as it is given, and what is typed
+ * arrives as a second POLLBEAR_ANSWERED event with question_id "q2". */
+void pollbear_survey_set_follow_up(PollBearSurvey *survey,
+                                   const char *question,
+                                   const char *placeholder);
+
+/* The follow-up comes after any answer, unless one of these is called after
+ * pollbear_survey_set_follow_up. The last call wins.
+ *
+ * Only after one of these options was picked, by position, from 0: */
+void pollbear_survey_follow_up_after_choices(PollBearSurvey *survey,
+                                             const uint32_t *indexes,
+                                             size_t count);
+/* Only after a score of this or less: */
+void pollbear_survey_follow_up_after_score_at_most(PollBearSurvey *survey, uint32_t score);
+/* Only after a score of this or more: */
+void pollbear_survey_follow_up_after_score_at_least(PollBearSurvey *survey, uint32_t score);
+
+/* Release a survey. Cards and rules it was handed to keep their own copy. */
+void pollbear_survey_free(PollBearSurvey *survey);
+
+/* Show survey on a card now. No rule or limit is consulted, but the card
+ * counts towards the gap between cards. */
+void pollbear_show(PollBearPanel *panel, const PollBearSurvey *survey);
 
 /* ---- Letting PollBear pick the moment ---------------------------------- */
 
@@ -91,14 +166,11 @@ typedef struct PollBearRule {
     bool again_only_if_unanswered;
 } PollBearRule;
 
-/* Add a survey that PollBear asks on its own: when event is tracked and rule
- * allows it. rule may be NULL for the defaults. A survey whose id is already
- * known is replaced. */
+/* Add survey as one that PollBear asks on its own: when event is tracked and
+ * rule allows it. rule may be NULL for the defaults. A survey whose id is
+ * already known is replaced. */
 void pollbear_add_survey(PollBearPanel *panel,
-                         const char *survey_id,
-                         const char *question,
-                         const char *const *options,
-                         size_t option_count,
+                         const PollBearSurvey *survey,
                          const char *event,
                          const PollBearRule *rule);
 

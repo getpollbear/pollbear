@@ -20,42 +20,49 @@ pub(crate) struct Context {
 /// `id` is the row's primary key. It is chosen here, not by the server, so
 /// that sending the same answer twice cannot store it twice.
 pub(crate) fn to_json(event: &Event, context: &Context, id: &str, now: SystemTime) -> String {
-    let (outcome, question_id, index, label, at) = match event {
-        Event::Answered(answer) => match &answer.value {
-            AnswerValue::Choice { index, label } => (
-                "answered",
-                answer.question_id.as_str(),
-                Some(*index),
-                Some(label.as_str()),
-                answer.answered_at,
-            ),
-        },
-        Event::Dismissed { .. } => ("dismissed", "", None, None, now),
-        Event::Shown { .. } => ("shown", "", None, None, now),
-    };
+    let null = || "null".to_owned();
+    let mut outcome = "answered";
+    // A showing or a dismissal is about the whole card, not one question.
+    let mut question_id = null();
+    let mut choice_index = null();
+    let mut choice_label = null();
+    let mut score = None;
+    let mut answer_text = None;
+    let mut at = now;
+    match event {
+        Event::Shown { .. } => outcome = "shown",
+        Event::Dismissed { .. } => outcome = "dismissed",
+        Event::Answered(answer) => {
+            question_id = quote(&answer.question_id);
+            at = answer.answered_at;
+            match &answer.value {
+                AnswerValue::Choice { index, label } => {
+                    choice_index = index.to_string();
+                    choice_label = quote(label);
+                }
+                AnswerValue::Score { score: given } => score = Some(given.to_string()),
+                AnswerValue::Text { text } => answer_text = Some(quote(text)),
+            }
+        }
+    }
 
     let mut fields: Vec<(&str, String)> = vec![
         ("id", quote(id)),
         ("survey_id", quote(event.survey_id())),
         ("outcome", quote(outcome)),
+        ("question_id", question_id),
+        ("choice_index", choice_index),
+        ("choice_label", choice_label),
     ];
-    // A showing or a dismissal is about the whole card, not one question.
-    fields.push((
-        "question_id",
-        if question_id.is_empty() {
-            "null".to_owned()
-        } else {
-            quote(question_id)
-        },
-    ));
-    fields.push((
-        "choice_index",
-        index.map_or_else(|| "null".to_owned(), |i| i.to_string()),
-    ));
-    fields.push((
-        "choice_label",
-        label.map_or_else(|| "null".to_owned(), quote),
-    ));
+    // These two came later than the table did. They are left out of a row
+    // that does not use them, so that a table made before them still takes
+    // every row it took before.
+    if let Some(score) = score {
+        fields.push(("score", score));
+    }
+    if let Some(answer_text) = answer_text {
+        fields.push(("answer_text", answer_text));
+    }
     fields.push(("occurred_at", quote(&iso8601(at))));
     fields.push(("app_id", quote(&context.app_id)));
     fields.push(("app_version", quote(&context.app_version)));
@@ -165,6 +172,54 @@ mod tests {
                     env!("CARGO_PKG_VERSION")
                 )
         );
+    }
+
+    #[test]
+    fn a_score_is_a_number_of_its_own() {
+        let event = Event::Answered(Answer {
+            survey_id: "recommend".to_owned(),
+            question_id: "q1".to_owned(),
+            value: AnswerValue::Score { score: 7 },
+            answered_at: at(1_796_886_902, 0),
+        });
+        let json = to_json(&event, &context(), "abc", at(0, 0));
+        assert!(json.contains(
+            r#""outcome":"answered","question_id":"q1","choice_index":null,"choice_label":null,"score":7,"occurred_at""#
+        ));
+        assert!(!json.contains("answer_text"));
+    }
+
+    #[test]
+    fn typed_words_are_sent_as_text() {
+        let event = Event::Answered(Answer {
+            survey_id: "export-quality".to_owned(),
+            question_id: "q2".to_owned(),
+            value: AnswerValue::Text {
+                text: "The audio was \"off\"\nby a second".to_owned(),
+            },
+            answered_at: at(1_796_886_902, 0),
+        });
+        let json = to_json(&event, &context(), "abc", at(0, 0));
+        assert!(json.contains(
+            r#""question_id":"q2","choice_index":null,"choice_label":null,"answer_text":"The audio was \"off\"\nby a second","occurred_at""#
+        ));
+        assert!(!json.contains("\"score\""));
+    }
+
+    #[test]
+    fn a_choice_row_is_the_same_as_before_scores_and_text_existed() {
+        let event = Event::Answered(Answer {
+            survey_id: "s".to_owned(),
+            question_id: "q1".to_owned(),
+            value: AnswerValue::Choice {
+                index: 0,
+                label: "Bad".to_owned(),
+            },
+            answered_at: at(1_796_886_902, 0),
+        });
+        let json = to_json(&event, &context(), "abc", at(0, 0));
+        assert!(!json.contains("score"));
+        assert!(!json.contains("answer_text"));
     }
 
     #[test]

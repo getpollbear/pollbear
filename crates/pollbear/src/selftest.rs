@@ -10,7 +10,8 @@
 //! Environment:
 //! - `POLLBEAR_SELFTEST`       run the script (checked by the host)
 //! - `POLLBEAR_SELFTEST_FULL`  also: show from another thread, a panicking
-//!   sink, cards asked for by rules, then full size and minimise
+//!   sink, cards asked for by rules, a score, a stacked list, a follow-up
+//!   that is typed into, then full size and minimise
 //! - `POLLBEAR_SELFTEST_OUT`   also write the report to this file
 //! - `POLLBEAR_SELFTEST_PNG`   path prefix for pictures of the card itself
 
@@ -26,7 +27,7 @@ use crate::controller::Controller;
 use crate::json::quote;
 use crate::layout::Hit;
 use crate::rules::{Limits, Rule};
-use crate::survey::{AnswerValue, Event, Sink, Survey};
+use crate::survey::{AnswerValue, Event, FollowUp, Sink, Survey};
 use crate::{PollBear, Snapshot};
 
 struct Check {
@@ -46,6 +47,8 @@ struct Test {
     checks: RefCell<Vec<Check>>,
     notes: RefCell<Vec<(&'static str, String)>>,
     host_had_focus: Cell<bool>,
+    /// How many events there were at the last `mark_events`.
+    marked: Cell<usize>,
 }
 
 /// Do `act`, wait `settle_ms`, then `check` a fresh snapshot.
@@ -96,6 +99,7 @@ pub(crate) fn run(controller: Rc<Controller>, handle: PollBear, host: String) {
         checks: RefCell::new(Vec::new()),
         notes: RefCell::new(Vec::new()),
         host_had_focus: Cell::new(false),
+        marked: Cell::new(0),
     });
 
     let mut stages = vec![
@@ -365,6 +369,211 @@ pub(crate) fn run(controller: Rc<Controller>, handle: PollBear, host: String) {
                 settle_ms: 700,
                 check: |t, s| t.check("the gap between cards holds", !s.panel_visible, s),
             },
+            // The other kinds of question. A score first.
+            Stage {
+                act: |t| {
+                    t.controller.show(
+                        Survey::score("selftest-score", "How likely are you to recommend it?", 0, 10)
+                            .labels("Not likely", "Very likely"),
+                    );
+                },
+                settle_ms: 600,
+                check: |t, s| {
+                    t.check("a score card is on screen", s.panel_visible, s);
+                    t.check("a score card is pinned", s.pinned, s);
+                    t.render("score");
+                },
+            },
+            Stage {
+                act: |t| t.click(Hit::Option(7)),
+                settle_ms: 600,
+                check: |t, _| {
+                    let events = t.events();
+                    t.check_with(
+                        "clicking a number reports that score",
+                        matches!(
+                            events.last(),
+                            Some(Event::Answered(answer))
+                                if answer.survey_id == "selftest-score"
+                                    && answer.value == AnswerValue::Score { score: 7 }
+                        ),
+                        format!("last={:?}", events.last()),
+                    );
+                },
+            },
+            // Five answers do not fit in a row, so they are stacked.
+            Stage {
+                act: |t| {
+                    t.controller.show(Survey::choice(
+                        "selftest-list",
+                        "How did you hear about us?",
+                        ["A friend", "YouTube", "Discord", "Search", "Somewhere else"],
+                    ));
+                },
+                settle_ms: 600,
+                check: |t, s| {
+                    let first = t.controller.rect_of(Hit::Option(0));
+                    let last = t.controller.rect_of(Hit::Option(4));
+                    let stacked = matches!((first, last), (Some(a), Some(b)) if a.x == b.x && b.y > a.y);
+                    t.check_with(
+                        "five answers are stacked",
+                        stacked,
+                        format!("first={first:?} last={last:?}"),
+                    );
+                    t.check("a taller card is still pinned", s.pinned, s);
+                    t.render("list");
+                },
+            },
+            Stage {
+                act: |t| t.click(Hit::Option(4)),
+                settle_ms: 600,
+                check: |t, _| {
+                    let events = t.events();
+                    t.check_with(
+                        "clicking the last of a stack reports it",
+                        matches!(
+                            events.last(),
+                            Some(Event::Answered(answer))
+                                if answer.value
+                                    == AnswerValue::Choice { index: 4, label: "Somewhere else".to_owned() }
+                        ),
+                        format!("last={:?}", events.last()),
+                    );
+                },
+            },
+            // A follow-up in words. The card may take the keyboard here, and
+            // only here: when the person clicks into its text box.
+            Stage {
+                act: |t| t.controller.show(with_follow_up()),
+                settle_ms: 600,
+                check: |_, _| {},
+            },
+            Stage {
+                act: |t| t.click(Hit::Option(0)),
+                settle_ms: 700,
+                check: |t, s| {
+                    let events = t.events();
+                    t.check_with(
+                        "the first answer is reported before the follow-up",
+                        matches!(
+                            events.last(),
+                            Some(Event::Answered(answer))
+                                if answer.survey_id == "selftest-follow-up" && answer.question_id == "q1"
+                        ),
+                        format!("last={:?}", events.last()),
+                    );
+                    t.check_with(
+                        "the follow-up's text box is up",
+                        t.controller.text_box_rect().is_some(),
+                        String::new(),
+                    );
+                    t.check("the follow-up card is on screen and pinned", s.panel_visible && s.pinned, s);
+                    t.check(
+                        "asking a follow-up does not take the keyboard",
+                        !s.panel_has_focus && s.host_has_focus == t.host_had_focus.get(),
+                        s,
+                    );
+                    t.render("follow-up");
+                },
+            },
+            Stage {
+                act: |t| {
+                    if let Some(rect) = t.controller.text_box_rect() {
+                        let (x, y) = rect.center();
+                        if let Some(how) = t.controller.surface().debug_click_at(x, y) {
+                            t.note("click", how);
+                        }
+                    }
+                },
+                settle_ms: 700,
+                check: |t, s| {
+                    // Only a host that had the keyboard can be seen to lend it.
+                    t.check(
+                        "clicking into the box gives the card the keyboard",
+                        s.panel_has_focus || !t.host_had_focus.get(),
+                        s,
+                    );
+                },
+            },
+            Stage {
+                act: |t| t.controller.surface().debug_type("hello bear"),
+                settle_ms: 700,
+                check: |t, _| {
+                    let typed = crate::controller::Surface::text_box_text(t.controller.surface());
+                    t.check_with(
+                        "typing goes into the box",
+                        typed == "hello bear" || !t.host_had_focus.get(),
+                        format!("typed={typed:?}"),
+                    );
+                    t.render("typed");
+                },
+            },
+            Stage {
+                // Return, the way someone finishing a sentence would send it.
+                act: |t| t.controller.surface().debug_type("\r"),
+                settle_ms: 800,
+                check: |t, s| {
+                    let events = t.events();
+                    let sent = matches!(
+                        events.last(),
+                        Some(Event::Answered(answer))
+                            if answer.question_id == "q2"
+                                && answer.value == AnswerValue::Text { text: "hello bear".to_owned() }
+                    );
+                    t.check_with(
+                        "Return sends what was typed",
+                        sent || !t.host_had_focus.get(),
+                        format!("last={:?}", events.last()),
+                    );
+                    t.check(
+                        "the keyboard goes back to the host",
+                        !s.panel_has_focus && s.host_has_focus == t.host_had_focus.get(),
+                        s,
+                    );
+                },
+            },
+            // And the quiet way out: Skip says nothing more.
+            Stage {
+                act: |t| {
+                    t.controller.hide();
+                    t.controller.show(with_follow_up());
+                },
+                settle_ms: 500,
+                check: |_, _| {},
+            },
+            Stage {
+                act: |t| t.click(Hit::Option(0)),
+                settle_ms: 600,
+                check: |_, _| {},
+            },
+            Stage {
+                act: |t| {
+                    t.mark_events();
+                    t.click(Hit::Skip);
+                },
+                settle_ms: 600,
+                check: |t, s| {
+                    let since = t.events_since_mark();
+                    t.check_with(
+                        "skipping a follow-up reports nothing more",
+                        since.is_empty(),
+                        format!("since={since:?}"),
+                    );
+                    t.check_with(
+                        "skipping takes the text box away",
+                        t.controller.text_box_rect().is_none(),
+                        String::new(),
+                    );
+                    t.check("the card says thanks after a skip", s.panel_visible, s);
+                },
+            },
+            Stage {
+                act: |_| {},
+                settle_ms: 1600,
+                check: |t, s| {
+                    t.check("the card goes away after the follow-up", !s.panel_visible, s);
+                },
+            },
             // Back to showing by hand, for the window-state stages.
             Stage {
                 act: |t| t.controller.show(survey()),
@@ -452,6 +661,20 @@ fn survey() -> Survey {
     Survey::choice("selftest", "How was that export?", ["Bad", "Fine", "Good"])
 }
 
+/// A question with a follow-up for anyone who picks the first answer.
+fn with_follow_up() -> Survey {
+    Survey::choice(
+        "selftest-follow-up",
+        "How was that export?",
+        ["Bad", "Fine", "Good"],
+    )
+    .follow_up(
+        FollowUp::text("What went wrong?")
+            .after_choices([0])
+            .placeholder("A few words"),
+    )
+}
+
 /// A survey that is asked by `rule`.
 fn asked_by(id: &str, rule: Rule) -> Survey {
     Survey::choice(id, "Asked by a rule. Was that right?", ["No", "Yes"]).when(rule)
@@ -478,6 +701,16 @@ fn run_stage(test: Rc<Test>, stages: Rc<Vec<Stage>>, index: usize) {
 impl Test {
     fn events(&self) -> Vec<Event> {
         self.events.lock().map(|e| e.clone()).unwrap_or_default()
+    }
+
+    /// Remember how many events there have been, for `events_since_mark`.
+    fn mark_events(&self) {
+        self.marked.set(self.events().len());
+    }
+
+    fn events_since_mark(&self) -> Vec<Event> {
+        self.events()
+            .split_off(self.marked.get().min(self.events().len()))
     }
 
     /// Say that `event` happened, the way an app's worker thread would.
@@ -524,6 +757,9 @@ impl Test {
             let mut path = PathBuf::from(prefix).into_os_string();
             path.push(format!("-{suffix}.png"));
             let path = PathBuf::from(path);
+            if let Some(folder) = path.parent() {
+                let _ = std::fs::create_dir_all(folder);
+            }
             if let Err(e) = self.controller.surface().debug_render_png(&path) {
                 self.note("png_error", e.to_string());
             }

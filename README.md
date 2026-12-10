@@ -20,20 +20,23 @@
 | Tauri | passes | passes |
 | SwiftUI, through the C interface | passes | not applicable |
 
-"Passes" means the scripted checks (see below), 41 of them. They show a card,
+"Passes" means the scripted checks (see below), 59 of them. They show a card,
 resize and move the host, click an answer, show a card from another thread,
 and make one listener panic on purpose. Then they leave the asking to rules:
 a card that waits for its event and its delay, quiet, asking once, and the gap
-between cards. Last, they take the host through full size and minimise. After
-each step they confirm that the card is still pinned to the bottom-right
-corner and that keyboard focus never left the host.
+between cards. They pick a score, pick from a stacked list, and type an answer
+into a follow-up. Last, they take the host through full size and minimise.
+After each step they confirm that the card is still pinned to the bottom-right
+corner and that the keyboard never left the host, except while the follow-up's
+text box was being typed into.
 
 The macOS results are from a developer machine. The Windows results are from
 a hosted CI runner (one small screen at 100% scale), where the script clicks
 the card with real input; the badge above shows the latest run. Nobody has
 used it at a Windows desktop yet, so high-DPI screens, several monitors, and
-how it looks and feels there are still unjudged. CI saves a picture of the
-card in each host as the `card-windows` artifact.
+how it looks and feels there are still unjudged, typing into a follow-up
+included. CI saves a picture of the card in each host as the `card-windows`
+artifact.
 
 ## Try it
 
@@ -48,8 +51,9 @@ hosts/swift/build.sh       # SwiftUI, linked against the C interface
 Each host shows the card. Type in the host's text field, click an answer, and
 keep typing: the text should carry on in the field.
 
-The winit host also has a rule in it: close the first card, then click the
-window. The third click asks a second question.
+The winit and SwiftUI hosts ask a follow-up if you pick "Bad": click into its
+box, type, and press Return. The winit host also has a rule in it: once the
+first card is gone, click the window. The third click asks for a score.
 
 To run the scripted checks instead, set `POLLBEAR_SELFTEST=1`. The host prints
 one line of JSON and exits with 0 on a full pass.
@@ -84,6 +88,45 @@ used from any thread.
 The listener hears three things: `Shown` when a card goes up, then `Answered`
 or `Dismissed` if the person does either. It is never called from inside your
 own call to `show`.
+
+## What it can ask
+
+| A score | A longer list | A follow-up in words |
+|---|---|---|
+| ![A card with the numbers 0 to 10 in a row](docs/card-score.png) | ![A card with five answers stacked one under another](docs/card-list.png) | ![A card with a one-line text box, Skip and Send](docs/card-follow-up.png) |
+
+```rust
+use pollbear::{FollowUp, Survey};
+
+// One-click answers. Up to four short ones share a row; more are stacked.
+Survey::choice(
+    "heard-from",
+    "How did you hear about us?",
+    ["A friend", "YouTube", "Discord", "Search", "Somewhere else"],
+);
+
+// A score: 0 to 10, or 1 to 5.
+Survey::score("recommend", "How likely are you to recommend Editor?", 0, 10)
+    .labels("Not likely", "Very likely");
+
+// One more question, answered in a few typed words.
+Survey::choice("export-quality", "How was that export?", ["Bad", "Fine", "Good"])
+    .follow_up(FollowUp::text("What went wrong?").after_choices([0]));
+```
+
+A follow-up comes after any answer unless you narrow it:
+`.after_choices([0])`, `.after_score_at_most(6)` or `.after_score_at_least(9)`.
+
+- **The first answer is never lost.** It is reported the moment it is clicked.
+  What is typed arrives as a second `Answered`, with the question id `"q2"`.
+  Skipping the follow-up reports nothing more.
+- **The text box is one line.** Return sends and Escape skips. What is typed
+  is trimmed and cut off at 1000 characters.
+- **This is the one place the card takes the keyboard**, and only when the
+  person clicks into the box. While they type, your window is told it lost
+  focus, as it would be for any other window. It gets the keyboard back when
+  they send, skip or close.
+- **A list shows eight answers at most**, and a score eleven numbers.
 
 ## Letting it pick the moment
 
@@ -161,7 +204,9 @@ folder: how often each event has happened and which surveys were shown. It
 never leaves the machine.
 
 From C the same things are `pollbear_set_app`, `pollbear_add_survey`,
-`pollbear_track` and `pollbear_set_quiet`.
+`pollbear_track` and `pollbear_set_quiet`. A survey is put together first with
+`pollbear_survey_choice` or `pollbear_survey_score`; everything is described
+in [`pollbear.h`](crates/pollbear-ffi/include/pollbear.h).
 
 ## From Swift
 
@@ -173,13 +218,26 @@ import PollBearKit
 let bear = PollBear(window: window) // on the main thread
 bear?.setApp(id: "com.example.editor", version: "1.2.0")
 bear?.add(
-    .init(id: "export-quality", question: "How was that export?", options: ["Bad", "Fine", "Good"]),
+    .init(
+        id: "export-quality", question: "How was that export?", options: ["Bad", "Fine", "Good"],
+        followUp: .init("What went wrong?", after: .choices([0]))),
     when: .on("export-finished", fromNth: 3)
+)
+bear?.add(
+    .score(
+        id: "recommend", question: "How likely are you to recommend Editor?",
+        lowLabel: "Not likely", highLabel: "Very likely"),
+    when: .on("export-finished", fromNth: 20)
 )
 
 bear?.track("export-finished") // wherever it happens, from any thread
 bear?.setQuiet(true)           // while a card would be in the way
-bear?.onEvent { event in print(event) }
+
+bear?.onEvent { event in
+    if case .answered(let answer) = event {
+        print(answer.surveyID, answer.questionID, answer.value) // .choice, .score or .text
+    }
+}
 ```
 
 The package links a prebuilt library that is not in the repository. Build it
@@ -212,15 +270,42 @@ can tell you how a survey is doing:
 
 ```sql
 select survey_id,
-       count(*) filter (where outcome = 'shown')     as shown,
-       count(*) filter (where outcome = 'answered')  as answered,
-       count(*) filter (where outcome = 'dismissed') as dismissed
+       count(*) filter (where outcome = 'shown')                            as shown,
+       count(*) filter (where outcome = 'answered' and answer_text is null) as answered,
+       count(*) filter (where outcome = 'dismissed')                        as dismissed
 from pollbear_responses
 group by survey_id;
 ```
 
 Shown, minus answered and dismissed, is how often a card was ignored, or
-taken away by the app before anyone got to it.
+taken away by the app before anyone got to it. (A typed follow-up is a second
+`answered` row for the same card, which is why the count leaves those out.)
+
+An answer fills one of three columns: `choice_index` (with `choice_label`),
+`score`, or `answer_text` for a follow-up, whose row has the question id
+`q2`.
+
+```sql
+-- The average of each score.
+select survey_id, round(avg(score), 1) as average, count(*) as answers
+from pollbear_responses
+where score is not null
+group by survey_id;
+
+-- What people typed, newest first.
+select occurred_at, survey_id, answer_text
+from pollbear_responses
+where answer_text is not null
+order by occurred_at desc;
+```
+
+Two things that catch people out:
+
+- **Run `setup.sql` again after updating PollBear.** A table made before
+  scores and typed answers existed refuses those rows. PollBear drops a row
+  that is refused and tells `on_error`; it does not keep retrying it.
+- **Typed answers are free text.** People write whatever they like there,
+  sometimes about themselves, so treat `answer_text` as personal data.
 
 - **Offline is fine.** Each row is written to a small queue on disk and
   sent from a background thread. An answer given offline, or just before the
@@ -231,9 +316,9 @@ taken away by the app before anyone got to it.
 - **No extra libraries.** Requests go through the operating system's own
   networking (`NSURLSession`, WinHTTP), so the machine's proxy settings and
   certificates apply.
-- **What is sent:** the survey and question ids, the choice, the time, your
-  app's id and version, the platform, and a random install id made on first
-  run. That is the whole row.
+- **What is sent:** the survey and question ids, the answer (a choice, a
+  score, or the words typed), the time, your app's id and version, the
+  platform, and a random install id made on first run. That is the whole row.
 
 One limit to know about: because the key is public, anyone who extracts it
 can add junk rows. The table's constraints reject malformed ones, but
@@ -252,6 +337,11 @@ PollBear does not rate-limit.
 Neither side uses a webview or an async runtime. What the card does and how it
 looks is written once and shared; each panel only draws and reports the
 pointer.
+
+The follow-up's text box is the system's own one-line text field, placed
+inside the card (`NSTextField`, or an `EDIT` control), so typing, selection,
+paste and input methods behave as they do everywhere else. The card's window
+can take the keyboard only while that box is up, and only by a click into it.
 
 ## What is here
 

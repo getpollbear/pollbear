@@ -40,60 +40,72 @@ final class Bear {
             _ = pollbear_send_to_supabase(panel, url, key)
         }
 
+        // Every event the C callback is told about goes to standard error,
+        // one line each. The scripted checks run with it listening too, so
+        // that what they click is seen to arrive through C.
+        pollbear_on_event(panel, { event, _ in logEvent(event) }, nil)
+
         if pollbear_selftest_requested() {
             pollbear_run_selftest(panel, "swiftui")
             return
         }
 
-        pollbear_on_event(
-            panel,
-            { event, surveyId, index, _ in
-                let id = surveyId.map { String(cString: $0) } ?? "?"
-                fputs("pollbear: \(id) event \(event) index \(index)\n", stderr)
-            },
-            nil
-        )
-
-        // The C interface takes an array of C strings and copies them.
-        let labels: [String] = ["Bad", "Fine", "Good"]
-        let options: [UnsafeMutablePointer<CChar>?] = labels.map { strdup($0) }
-        defer { options.forEach { free($0) } }
-        let pointers: [UnsafePointer<CChar>?] = options.map { UnsafePointer($0) }
-        pointers.withUnsafeBufferPointer { buffer in
-            pollbear_show(
-                panel,
-                "export-quality",
-                "How was that export?",
-                buffer.baseAddress,
-                buffer.count
-            )
-        }
+        // A question with a follow-up for anyone who picks the first answer.
+        let survey = choiceSurvey("export-quality", "How was that export?", ["Bad", "Fine", "Good"])
+        pollbear_survey_set_follow_up(survey, "What went wrong?", "A few words")
+        pollbear_survey_follow_up_after_choices(survey, [0], 1)
+        pollbear_show(panel, survey)
+        // The card keeps its own copy.
+        pollbear_survey_free(survey)
     }
 }
 
-/// Add a two-answer survey that a rule asks, through the C interface, which
-/// takes an array of C strings and copies them.
+/// Write what the C callback was told as one line on standard error.
+func logEvent(_ event: UnsafePointer<PollBearEvent>?) {
+    guard let event = event?.pointee else { return }
+    let text = { (pointer: UnsafePointer<CChar>?) in pointer.map { String(cString: $0) } ?? "-" }
+    var line = "c-event: "
+    switch Int(event.kind) {
+    case Int(POLLBEAR_SHOWN): line += "shown"
+    case Int(POLLBEAR_ANSWERED): line += "answered"
+    case Int(POLLBEAR_DISMISSED): line += "dismissed"
+    default: line += "kind \(event.kind)"
+    }
+    line += " survey=\(text(event.survey_id))"
+    switch Int(event.answer) {
+    case Int(POLLBEAR_ANSWER_CHOICE):
+        line += " question=\(text(event.question_id)) choice index=\(event.index) label=\(text(event.label))"
+    case Int(POLLBEAR_ANSWER_SCORE):
+        line += " question=\(text(event.question_id)) score=\(event.score)"
+    case Int(POLLBEAR_ANSWER_TEXT):
+        line += " question=\(text(event.question_id)) text=\(text(event.text))"
+    default: break
+    }
+    fputs(line + "\n", stderr)
+}
+
+/// A question with one-click answers, through the C interface, which takes
+/// an array of C strings and copies them. Release it with
+/// `pollbear_survey_free`.
+func choiceSurvey(_ id: String, _ question: String, _ labels: [String]) -> OpaquePointer? {
+    let options: [UnsafeMutablePointer<CChar>?] = labels.map { strdup($0) }
+    defer { options.forEach { free($0) } }
+    let pointers: [UnsafePointer<CChar>?] = options.map { UnsafePointer($0) }
+    return pointers.withUnsafeBufferPointer { buffer in
+        pollbear_survey_choice(id, question, buffer.baseAddress, buffer.count)
+    }
+}
+
+/// Add a two-answer survey that a rule asks.
 func addSurvey(
     _ panel: OpaquePointer,
     _ id: String,
     event: String,
     rule: UnsafePointer<PollBearRule>?
 ) {
-    let labels: [String] = ["No", "Yes"]
-    let options: [UnsafeMutablePointer<CChar>?] = labels.map { strdup($0) }
-    defer { options.forEach { free($0) } }
-    let pointers: [UnsafePointer<CChar>?] = options.map { UnsafePointer($0) }
-    pointers.withUnsafeBufferPointer { buffer in
-        pollbear_add_survey(
-            panel,
-            id,
-            "Asked by a rule. Was that right?",
-            buffer.baseAddress,
-            buffer.count,
-            event,
-            rule
-        )
-    }
+    let survey = choiceSurvey(id, "Asked by a rule. Was that right?", ["No", "Yes"])
+    pollbear_add_survey(panel, survey, event, rule)
+    pollbear_survey_free(survey)
 }
 
 /// Drives the rule functions of the C interface on a timer and checks what
@@ -156,6 +168,20 @@ final class RulesCheck {
                 pollbear_track(panel, "c-import")
             },
             Step(name: "hide takes the card away", wait: 0.4, visible: false) {
+                pollbear_hide(panel)
+            },
+            // The other kind of question, with everything that can be set
+            // on one, to see that it all goes through C and comes up.
+            Step(name: "a score with a follow-up is asked too", wait: 0.6, visible: true) {
+                let survey = pollbear_survey_score("c-score", "How likely are you to recommend it?", 0, 10)
+                pollbear_survey_set_score_labels(survey, "Not likely", "Very likely")
+                pollbear_survey_set_follow_up(survey, "What is the main reason?", nil)
+                pollbear_survey_follow_up_after_score_at_most(survey, 6)
+                pollbear_add_survey(panel, survey, "c-score", nil)
+                pollbear_survey_free(survey)
+                pollbear_track(panel, "c-score")
+            },
+            Step(name: "and taken away again", wait: 0.4, visible: false) {
                 pollbear_hide(panel)
             },
         ]
