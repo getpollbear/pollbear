@@ -119,6 +119,74 @@ jobs:
             Start-Sleep -Seconds 1
           }
 
+      # The card as a screen reader finds it, through UI Automation, which is
+      # what Narrator uses. The question, its answers and the close button
+      # must be there by name and kind; pressing an answer through it must
+      # work; and the follow-up that comes next must be there as well, with
+      # its text box named after its question.
+      - name: What a screen reader finds
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        timeout-minutes: 3
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName UIAutomationClient
+          Add-Type -AssemblyName UIAutomationTypes
+          $automation = [System.Windows.Automation.AutomationElement]
+          $scope = [System.Windows.Automation.TreeScope]
+          $process = Start-Process -FilePath "target\debug\host-winit.exe" -PassThru -NoNewWindow
+          Start-Sleep -Seconds 6
+          $problems = @()
+
+          # The card is a window of the host's own process. Depending on the
+          # version of Windows it is listed beside the host or inside it.
+          $mine = New-Object System.Windows.Automation.PropertyCondition($automation::ProcessIdProperty, $process.Id)
+          $card = $automation::RootElement.FindAll($scope::Descendants, $mine) |
+            Where-Object { $_.Current.ClassName -like 'PollBearCard-*' } | Select-Object -First 1
+          if (-not $card) {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            Write-Host "the card was not found among the host's windows"
+            exit 1
+          }
+
+          function Describe($element) {
+            $everything = [System.Windows.Automation.Condition]::TrueCondition
+            foreach ($found in $element.FindAll($scope::Descendants, $everything)) {
+              $kind = $found.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''
+              "{0}: {1}" -f $kind, $found.Current.Name
+            }
+          }
+          function Expect($found, $wanted, $when) {
+            foreach ($want in $wanted) {
+              if ($found -notcontains $want) { $script:problems += "$when, missing: $want" }
+            }
+          }
+
+          Write-Host ("the card is called: " + $card.Current.Name)
+          $question = @(Describe $card)
+          $question | ForEach-Object { Write-Host "  $_" }
+          if ($card.Current.Name -ne 'Survey: How was that export?') { $problems += "the card is called '$($card.Current.Name)'" }
+          Expect $question @('Text: How was that export?', 'Button: Bad', 'Button: Fine', 'Button: Good', 'Button: Close') 'with the question up'
+
+          $named = New-Object System.Windows.Automation.PropertyCondition($automation::NameProperty, 'Bad')
+          $bad = $card.FindFirst($scope::Descendants, $named)
+          if ($bad) {
+            $bad.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            Start-Sleep -Seconds 2
+            Write-Host ("after pressing Bad, the card is called: " + $card.Current.Name)
+            $follow = @(Describe $card)
+            $follow | ForEach-Object { Write-Host "  $_" }
+            Expect $follow @('Text: What went wrong?', 'Edit: What went wrong?', 'Button: Skip', 'Button: Send', 'Button: Close') 'with the follow-up up'
+          } else {
+            $problems += 'there is no button called Bad to press'
+          }
+
+          Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+          if ($problems.Count -gt 0) {
+            $problems | ForEach-Object { Write-Host "PROBLEM: $_" }
+            exit 1
+          }
+          Write-Host 'a screen reader finds everything and can press it'
+
       - name: Upload the pictures
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         uses: actions/upload-artifact@v4

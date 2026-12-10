@@ -186,6 +186,27 @@ impl Question {
         }
     }
 
+    /// What a screen reader says for each thing that can be clicked, in
+    /// order. For a score, the first and last numbers carry the words for
+    /// their ends, since the words are otherwise only seen.
+    pub(crate) fn spoken_labels(&self) -> Vec<String> {
+        let mut labels = self.button_labels();
+        if let QuestionKind::Score {
+            low_label,
+            high_label,
+            ..
+        } = &self.kind
+        {
+            let last = labels.len().saturating_sub(1);
+            for (index, words) in [(0, low_label), (last, high_label)] {
+                if let (Some(label), Some(words)) = (labels.get_mut(index), words) {
+                    *label = format!("{label}, {words}");
+                }
+            }
+        }
+        labels
+    }
+
     /// The answer that clicking button `index` gives.
     pub(crate) fn answer_at(&self, index: usize) -> Option<AnswerValue> {
         match &self.kind {

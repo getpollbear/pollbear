@@ -4,13 +4,14 @@
 use std::io;
 use std::path::Path;
 
+use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
     NSApplication, NSBitmapImageFileType, NSEvent, NSEventModifierFlags, NSEventType,
     NSWindowStyleMask,
 };
-use objc2_foundation::{NSDictionary, NSPoint, NSProcessInfo, NSRect, NSSize, NSString};
+use objc2_foundation::{NSArray, NSDictionary, NSPoint, NSProcessInfo, NSRect, NSSize, NSString};
 
 use super::Panel;
 use crate::{Snapshot, layout};
@@ -174,6 +175,87 @@ impl Panel {
             shadowed && see_through,
             format!("has_shadow={shadowed} see_through_corners={see_through}"),
         )
+    }
+
+    /// What a screen reader is told is on the card, in order: what kind of
+    /// thing each is ("text", "button" or "edit") and what is said for it.
+    /// Read through the calls that VoiceOver's questions end up in.
+    pub(crate) fn debug_spoken(&self) -> Vec<(String, String)> {
+        self.spoken_things()
+            .into_iter()
+            .map(|(kind, words, _)| (kind, words))
+            .collect()
+    }
+
+    /// Press the thing a screen reader calls `words`, the way VoiceOver
+    /// does. False if nothing is called that or it cannot be pressed, or if
+    /// it is not what the card says is at its own place on screen.
+    pub(crate) fn debug_press_spoken(&self, words: &str) -> bool {
+        let Some((_, _, thing)) = self
+            .spoken_things()
+            .into_iter()
+            .find(|(kind, said, _)| kind == "button" && said == words)
+        else {
+            return false;
+        };
+        let view: &AnyObject = &self.0.view;
+        // SAFETY: messages from the accessibility protocol, sent to objects
+        // that answer it, with the types it declares.
+        unsafe {
+            // Find it again by where it is, as a screen reader following
+            // the pointer would, and press what was found there.
+            let frame: NSRect = msg_send![&*thing, accessibilityFrame];
+            let middle = NSPoint::new(
+                frame.origin.x + frame.size.width / 2.0,
+                frame.origin.y + frame.size.height / 2.0,
+            );
+            let there: Option<Retained<AnyObject>> = msg_send![view, accessibilityHitTest: middle];
+            match there {
+                Some(there) if Retained::as_ptr(&there) == Retained::as_ptr(&thing) => {
+                    msg_send![&*there, accessibilityPerformPress]
+                }
+                _ => false,
+            }
+        }
+    }
+
+    /// Each thing a screen reader finds in the card: its kind, what is said
+    /// for it, and the thing itself.
+    fn spoken_things(&self) -> Vec<(String, String, Retained<AnyObject>)> {
+        let view: &AnyObject = &self.0.view;
+        // SAFETY: messages from the accessibility protocol, sent to objects
+        // that answer it, with the return types it declares.
+        unsafe {
+            let children: Option<Retained<NSArray<AnyObject>>> =
+                msg_send![view, accessibilityChildren];
+            let Some(children) = children else {
+                return Vec::new();
+            };
+            children
+                .iter()
+                .map(|thing| {
+                    let role: Option<Retained<NSString>> = msg_send![&*thing, accessibilityRole];
+                    let kind = match role.map(|role| role.to_string()).as_deref() {
+                        Some("AXStaticText") => "text".to_owned(),
+                        Some("AXButton") => "button".to_owned(),
+                        Some("AXTextField") => "edit".to_owned(),
+                        other => other.unwrap_or("nothing").to_owned(),
+                    };
+                    // Words to be read are a text's value. Anything else is
+                    // said by its label.
+                    let words: Option<Retained<AnyObject>> = if kind == "text" {
+                        msg_send![&*thing, accessibilityValue]
+                    } else {
+                        msg_send![&*thing, accessibilityLabel]
+                    };
+                    let words = words
+                        .and_then(|words| words.downcast::<NSString>().ok())
+                        .map(|words| words.to_string())
+                        .unwrap_or_default();
+                    (kind, words, thing)
+                })
+                .collect()
+        }
     }
 
     /// Render the card's own pixels to a PNG. Needs no screen-recording

@@ -71,6 +71,35 @@ pub(crate) trait Surface {
     fn text_box_text(&self) -> String {
         String::new()
     }
+    /// What is on the card has changed: another question, a follow-up, the
+    /// thank-you, or nothing at all. A panel that tells a screen reader
+    /// what the card holds reads it again from `Controller::items`.
+    fn content_changed(&self) {}
+    /// Say `text` to someone using a screen reader, without taking them
+    /// away from what they are doing.
+    fn announce(&self, _text: &str) {}
+}
+
+/// What the card as a whole is called by a screen reader.
+#[cfg_attr(not(any(target_os = "macos", windows, test)), allow(dead_code))]
+pub(crate) const CARD_NAME: &str = "Survey";
+
+/// One thing on the card, as it is told to someone who cannot see it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Item {
+    pub kind: ItemKind,
+    /// What a screen reader says for it.
+    pub label: String,
+    /// Where it is on the card, in layout units.
+    pub rect: layout::Rect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ItemKind {
+    /// Words to be read: the question, or the thank-you.
+    Text,
+    /// Something to press, and what pressing it does.
+    Button(Hit),
 }
 
 struct State {
@@ -78,6 +107,8 @@ struct State {
     layout: Layout,
     hover: Option<Hit>,
     pressed: Option<Hit>,
+    /// The button the keyboard is on, where a platform lets it be on one.
+    focus: Option<Hit>,
     /// The follow-up's text box has the keyboard.
     typing: bool,
     sinks: Vec<Box<dyn Sink>>,
@@ -128,6 +159,7 @@ impl<S: Surface + 'static> Controller<S> {
                 layout: Layout::default(),
                 hover: None,
                 pressed: None,
+                focus: None,
                 typing: false,
                 sinks: Vec::new(),
                 catalog: Vec::new(),
@@ -184,6 +216,7 @@ impl<S: Surface + 'static> Controller<S> {
             let mut state = self.state.borrow_mut();
             state.hover = None;
             state.pressed = None;
+            state.focus = None;
             state.typing = false;
             state.waiting = None;
         }
@@ -192,6 +225,7 @@ impl<S: Surface + 'static> Controller<S> {
         self.surface.hide_text_box();
         if self.flags.visible.swap(false, Ordering::SeqCst) {
             self.surface.dismiss();
+            self.surface.content_changed();
         }
     }
 
@@ -369,11 +403,99 @@ impl<S: Surface + 'static> Controller<S> {
         let scene = Scene {
             content,
             layout: &state.layout,
-            hover: state.hover,
+            // A button the keyboard is on is shown the way one under the
+            // pointer is.
+            hover: state.hover.or(state.focus),
             pressed: state.pressed,
             typing: state.typing,
         };
         paint::paint(&scene, &Theme::for_dark(dark), painter);
+    }
+
+    // --- For screen readers -------------------------------------------------
+
+    /// What is on the card right now, in reading order. Empty while no card
+    /// is up. The follow-up's text box is not in the list: it is a control
+    /// of the system's own, which the panel names with `text_box_label`.
+    #[cfg_attr(not(any(target_os = "macos", windows, test)), allow(dead_code))]
+    pub(crate) fn items(&self) -> Vec<Item> {
+        if !self.flags.visible.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        let state = self.state.borrow();
+        let Some(survey) = &state.survey else {
+            return Vec::new();
+        };
+        let layout = &state.layout;
+        let text = |label: &str, rect| Item {
+            kind: ItemKind::Text,
+            label: label.to_owned(),
+            rect,
+        };
+        let button = |label: &str, rect, hit| Item {
+            kind: ItemKind::Button(hit),
+            label: label.to_owned(),
+            rect,
+        };
+        match (layout.phase, &survey.follow_up) {
+            (Phase::Question, _) => {
+                let mut items = vec![text(&survey.question.text, layout.question)];
+                let labels = survey.question.spoken_labels();
+                for (index, (label, rect)) in labels.iter().zip(&layout.options).enumerate() {
+                    items.push(button(label, *rect, Hit::Option(index)));
+                }
+                items.push(button("Close", layout.close, Hit::Close));
+                items
+            }
+            (Phase::FollowUp, Some(follow_up)) => vec![
+                text(&follow_up.text, layout.question),
+                button("Skip", layout.skip, Hit::Skip),
+                button("Send", layout.send, Hit::Send),
+                button("Close", layout.close, Hit::Close),
+            ],
+            _ => vec![text("Thanks", layout.thanks)],
+        }
+    }
+
+    /// What the follow-up's text box is for, while a follow-up is up. Only
+    /// macOS asks: Windows names a text box after the text before it.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn text_box_label(&self) -> Option<String> {
+        if !self.flags.visible.load(Ordering::SeqCst) {
+            return None;
+        }
+        let state = self.state.borrow();
+        match (state.layout.phase, &state.survey) {
+            (Phase::FollowUp, Some(survey)) => survey.follow_up.as_ref().map(|f| f.text.clone()),
+            _ => None,
+        }
+    }
+
+    /// Press `hit` the way a click on it would, for a screen reader. False
+    /// if there is no such thing on the card right now.
+    #[cfg_attr(not(any(target_os = "macos", windows, test)), allow(dead_code))]
+    pub(crate) fn press(self: &Rc<Self>, hit: Hit) -> bool {
+        let on_the_card = self.flags.visible.load(Ordering::SeqCst)
+            && self.state.borrow().layout.rect_of(hit).is_some();
+        if on_the_card {
+            self.activate(hit);
+        }
+        on_the_card
+    }
+
+    /// The keyboard is on `focus`, or on no button of the card's. Only
+    /// Windows can put it on one, and only when a screen reader does.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn focus_changed(&self, focus: Option<Hit>) {
+        let changed = {
+            let mut state = self.state.borrow_mut();
+            let changed = state.focus != focus;
+            state.focus = focus;
+            changed
+        };
+        if changed {
+            self.surface.redraw();
+        }
     }
 
     // --- Called by the platform's text box --------------------------------
@@ -422,6 +544,7 @@ impl<S: Surface + 'static> Controller<S> {
                 if let Some(text_box) = text_box {
                     self.surface.show_text_box(text_box, "");
                 }
+                self.surface.content_changed();
             }
         }
     }
@@ -549,16 +672,21 @@ impl<S: Surface + 'static> Controller<S> {
         self.surface.hide_text_box();
         let layout = self.lay_out(&survey, Phase::Question);
         let survey_id = survey.id.clone();
+        let asking = format!("{CARD_NAME}: {}", survey.question.text);
         {
             let mut state = self.state.borrow_mut();
             state.survey = Some(survey);
             state.layout = layout;
             state.hover = None;
             state.pressed = None;
+            state.focus = None;
             state.typing = false;
             state.waiting = None;
         }
         self.present();
+        self.surface.content_changed();
+        // Someone who cannot see the card go up is told that it has.
+        self.surface.announce(&asking);
         self.emit_later(Event::Shown { survey_id });
         Ok(())
     }
@@ -674,11 +802,14 @@ impl<S: Surface + 'static> Controller<S> {
             state.layout = layout;
             state.hover = None;
             state.pressed = None;
+            state.focus = None;
             state.typing = false;
         }
         self.present();
         self.surface
             .show_text_box(text_box, follow_up.placeholder.as_deref().unwrap_or(""));
+        self.surface.content_changed();
+        self.surface.announce(&follow_up.text);
     }
 
     /// Leave the follow-up unanswered. The question itself was answered, so
@@ -725,9 +856,11 @@ impl<S: Surface + 'static> Controller<S> {
             state.layout = layout::thanks();
             state.hover = None;
             state.pressed = None;
+            state.focus = None;
             state.typing = false;
         }
         self.present();
+        self.surface.content_changed();
 
         let generation = self.generation.get();
         let weak = Rc::downgrade(self);
@@ -843,6 +976,10 @@ mod tests {
         /// What the person has typed into it.
         typed: RefCell<String>,
         text_box_hides: Cell<u32>,
+        /// What a screen reader was asked to say, and how often it was
+        /// told that the card's contents changed.
+        announced: RefCell<Vec<String>>,
+        content_changes: Cell<u32>,
     }
 
     impl Surface for FakeSurface {
@@ -873,6 +1010,12 @@ mod tests {
             self.text_box_hides.set(self.text_box_hides.get() + 1);
             *self.text_box.borrow_mut() = None;
             self.typed.borrow_mut().clear();
+        }
+        fn content_changed(&self) {
+            self.content_changes.set(self.content_changes.get() + 1);
+        }
+        fn announce(&self, text: &str) {
+            self.announced.borrow_mut().push(text.to_owned());
         }
         fn text_box_text(&self) -> String {
             self.typed.borrow().clone()
@@ -2123,5 +2266,242 @@ mod tests {
             history(&scratch),
             format!("pollbear-history 1\nfirst\t{T0}\n")
         );
+    }
+
+    // --- For screen readers -----------------------------------------------
+
+    /// What kind of thing each item is, and what is said for it.
+    fn spoken(f: &Fixture) -> Vec<(ItemKind, String)> {
+        f.controller
+            .items()
+            .into_iter()
+            .map(|item| (item.kind, item.label))
+            .collect()
+    }
+
+    fn said(kind: ItemKind, label: &str) -> (ItemKind, String) {
+        (kind, label.to_owned())
+    }
+
+    #[test]
+    fn a_question_is_described_in_reading_order() {
+        let f = fixture();
+        assert_eq!(spoken(&f), [], "nothing is up yet");
+
+        f.controller.show(survey());
+        assert_eq!(
+            spoken(&f),
+            [
+                said(ItemKind::Text, "How was that export?"),
+                said(ItemKind::Button(Hit::Option(0)), "Bad"),
+                said(ItemKind::Button(Hit::Option(1)), "Fine"),
+                said(ItemKind::Button(Hit::Option(2)), "Good"),
+                said(ItemKind::Button(Hit::Close), "Close"),
+            ]
+        );
+        // Each thing is where the card draws it.
+        for item in f.controller.items() {
+            if let ItemKind::Button(hit) = item.kind {
+                assert_eq!(f.controller.rect_of(hit), Some(item.rect));
+            }
+            assert!(item.rect.w > 0.0 && item.rect.h > 0.0, "{item:?}");
+        }
+        assert_eq!(f.controller.text_box_label(), None);
+
+        f.controller.hide();
+        assert_eq!(spoken(&f), [], "and nothing once it is gone");
+    }
+
+    #[test]
+    fn the_ends_of_a_score_are_spoken_with_their_numbers() {
+        let f = fixture();
+        f.controller.show(
+            Survey::score("recommend", "How likely are you to recommend it?", 0, 10)
+                .labels("Not likely", "Very likely"),
+        );
+        let items = spoken(&f);
+        assert_eq!(items.len(), 1 + 11 + 1);
+        assert_eq!(
+            items[1],
+            said(ItemKind::Button(Hit::Option(0)), "0, Not likely")
+        );
+        assert_eq!(items[6], said(ItemKind::Button(Hit::Option(5)), "5"));
+        assert_eq!(
+            items[11],
+            said(ItemKind::Button(Hit::Option(10)), "10, Very likely")
+        );
+
+        // Without words for its ends, a score is only numbers.
+        f.controller
+            .show(Survey::score("stars", "How was it?", 1, 5));
+        let items = spoken(&f);
+        assert_eq!(items[1], said(ItemKind::Button(Hit::Option(0)), "1"));
+        assert_eq!(items[5], said(ItemKind::Button(Hit::Option(4)), "5"));
+    }
+
+    #[test]
+    fn a_follow_up_and_the_thank_you_are_described_too() {
+        let f = fixture();
+        f.controller.show(with_follow_up());
+        click(&f.controller, Hit::Option(0));
+        assert_eq!(
+            spoken(&f),
+            [
+                said(ItemKind::Text, "What went wrong?"),
+                said(ItemKind::Button(Hit::Skip), "Skip"),
+                said(ItemKind::Button(Hit::Send), "Send"),
+                said(ItemKind::Button(Hit::Close), "Close"),
+            ]
+        );
+        // The text box is the system's own control; this is its name.
+        assert_eq!(
+            f.controller.text_box_label().as_deref(),
+            Some("What went wrong?")
+        );
+
+        click(&f.controller, Hit::Skip);
+        assert_eq!(spoken(&f), [said(ItemKind::Text, "Thanks")]);
+        assert_eq!(f.controller.text_box_label(), None);
+    }
+
+    #[test]
+    fn pressing_for_a_screen_reader_is_the_same_as_a_click() {
+        let f = fixture();
+        // Nothing is up, so there is nothing to press.
+        assert!(!f.controller.press(Hit::Option(0)));
+
+        f.controller.show(with_follow_up());
+        // Not on this card: it has no Send yet, and no ninth answer.
+        assert!(!f.controller.press(Hit::Send));
+        assert!(!f.controller.press(Hit::Option(8)));
+        assert_eq!(f.events.lock().unwrap().len(), 0);
+
+        assert!(f.controller.press(Hit::Option(0)));
+        let Some(Event::Answered(answer)) = last_event(&f) else {
+            panic!("expected an answer");
+        };
+        assert_eq!(
+            answer.value,
+            AnswerValue::Choice {
+                index: 0,
+                label: "Bad".to_owned()
+            }
+        );
+        // The follow-up is up now, with its own things to press.
+        assert!(!f.controller.press(Hit::Option(0)));
+        f.controller.surface().type_text("the audio drifted");
+        assert!(f.controller.press(Hit::Send));
+        assert_eq!(
+            answered_text(&f),
+            [("q2".to_owned(), "the audio drifted".to_owned())]
+        );
+
+        // And closing is a dismissal, as it is with the pointer.
+        f.controller.show(survey());
+        assert!(f.controller.press(Hit::Close));
+        assert!(matches!(last_event(&f), Some(Event::Dismissed { .. })));
+    }
+
+    #[test]
+    fn a_button_the_keyboard_is_on_is_drawn_like_one_under_the_pointer() {
+        let f = fixture();
+        let surface = f.controller.surface();
+        f.controller.show(survey());
+        /// The colours the card's buttons are filled with, which is where
+        /// the pointer being over one shows.
+        struct Fills(Vec<crate::theme::Rgba>);
+        impl Painter for Fills {
+            fn card(
+                &mut self,
+                _: f64,
+                _: f64,
+                _: f64,
+                _: crate::theme::Rgba,
+                _: crate::theme::Rgba,
+            ) {
+            }
+            fn fill_round_rect(&mut self, _: layout::Rect, _: f64, color: crate::theme::Rgba) {
+                self.0.push(color);
+            }
+            fn polyline(&mut self, _: &[(f64, f64)], _: f64, _: crate::theme::Rgba) {}
+            fn text(
+                &mut self,
+                _: &str,
+                _: layout::Rect,
+                _: FontRole,
+                _: crate::theme::Rgba,
+                _: paint::Align,
+            ) {
+            }
+            fn text_line(
+                &mut self,
+                _: &str,
+                _: layout::Rect,
+                _: FontRole,
+                _: crate::theme::Rgba,
+                _: paint::Align,
+            ) {
+            }
+        }
+        let fills = |controller: &Controller<FakeSurface>| {
+            let mut painter = Fills(Vec::new());
+            controller.paint(false, &mut painter);
+            painter.0
+        };
+        let at_rest = fills(&f.controller);
+
+        let before = surface.redraws.get();
+        f.controller.focus_changed(Some(Hit::Option(1)));
+        assert_eq!(surface.redraws.get(), before + 1);
+        let focused = fills(&f.controller);
+        assert_ne!(focused, at_rest);
+        // The same as the pointer being over it.
+        f.controller.focus_changed(None);
+        let (x, y) = f.controller.rect_of(Hit::Option(1)).unwrap().center();
+        f.controller.pointer_moved(x, y);
+        assert_eq!(fills(&f.controller), focused);
+        f.controller.pointer_left();
+
+        // Saying the same thing twice draws nothing again.
+        f.controller.focus_changed(Some(Hit::Option(1)));
+        let before = surface.redraws.get();
+        f.controller.focus_changed(Some(Hit::Option(1)));
+        assert_eq!(surface.redraws.get(), before);
+
+        // A new card starts with the keyboard on nothing.
+        f.controller.show(survey());
+        assert_eq!(fills(&f.controller), at_rest);
+    }
+
+    #[test]
+    fn a_card_going_up_is_said_and_every_change_is_passed_on() {
+        let f = fixture();
+        let surface = f.controller.surface();
+        f.controller.show(with_follow_up());
+        assert_eq!(
+            *surface.announced.borrow(),
+            ["Survey: How was that export?"]
+        );
+        assert_eq!(surface.content_changes.get(), 1);
+
+        // The follow-up is said as well: it is a new question.
+        click(&f.controller, Hit::Option(0));
+        assert_eq!(
+            *surface.announced.borrow(),
+            ["Survey: How was that export?", "What went wrong?"]
+        );
+        assert_eq!(surface.content_changes.get(), 2);
+
+        // The thank-you and the card going away change what is there,
+        // without anything being said.
+        click(&f.controller, Hit::Skip);
+        assert_eq!(surface.content_changes.get(), 3);
+        f.controller.hide();
+        assert_eq!(surface.content_changes.get(), 4);
+        assert_eq!(surface.announced.borrow().len(), 2);
+
+        // Hiding a card that is not up changes nothing.
+        f.controller.hide();
+        assert_eq!(surface.content_changes.get(), 4);
     }
 }

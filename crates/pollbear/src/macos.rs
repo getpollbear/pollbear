@@ -9,6 +9,12 @@
 //! The panel never takes the keyboard, with one exception: a follow-up puts
 //! an `NSTextField` on the card, and clicking into that field makes the
 //! panel the key window until the follow-up is sent, skipped or closed.
+//!
+//! The card is drawn, not built from controls, so a screen reader would find
+//! nothing in it. The view therefore says what it holds: it is a group
+//! called "Survey", and for each thing the controller lists (the question,
+//! each answer, the close button) it hands VoiceOver an element that can be
+//! read and, if it is a button, pressed.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -20,29 +26,35 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBackingStoreType,
-    NSBezierPath, NSColor, NSEvent, NSFocusRingType, NSFont, NSFontAttributeName,
-    NSFontWeightMedium, NSFontWeightRegular, NSForegroundColorAttributeName, NSLineBreakMode,
-    NSLineCapStyle, NSLineJoinStyle, NSMutableParagraphStyle, NSPanel,
-    NSParagraphStyleAttributeName, NSResponder, NSStringDrawing, NSStringDrawingOptions,
-    NSStringNSExtendedStringDrawing, NSTextAlignment, NSTextField, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
-    NSWindowDidBecomeKeyNotification, NSWindowDidEndLiveResizeNotification,
-    NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
-    NSWindowDidResignKeyNotification, NSWindowDidResizeNotification, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowWillCloseNotification,
+    NSAccessibility, NSAccessibilityAnnouncementKey,
+    NSAccessibilityAnnouncementRequestedNotification, NSAccessibilityButtonRole,
+    NSAccessibilityElement, NSAccessibilityGroupRole, NSAccessibilityLayoutChangedNotification,
+    NSAccessibilityPostNotification, NSAccessibilityPostNotificationWithUserInfo,
+    NSAccessibilityPriorityKey, NSAccessibilityPriorityLevel, NSAccessibilityStaticTextRole,
+    NSAccessibilityUnignoredDescendant, NSAppearanceCustomization, NSAppearanceNameAqua,
+    NSAppearanceNameDarkAqua, NSBackingStoreType, NSBezierPath, NSColor, NSEvent, NSFocusRingType,
+    NSFont, NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular,
+    NSForegroundColorAttributeName, NSLineBreakMode, NSLineCapStyle, NSLineJoinStyle,
+    NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName, NSResponder, NSStringDrawing,
+    NSStringDrawingOptions, NSStringNSExtendedStringDrawing, NSTextAlignment, NSTextField,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowAnimationBehavior,
+    NSWindowCollectionBehavior, NSWindowDidBecomeKeyNotification,
+    NSWindowDidEndLiveResizeNotification, NSWindowDidEnterFullScreenNotification,
+    NSWindowDidExitFullScreenNotification, NSWindowDidResignKeyNotification,
+    NSWindowDidResizeNotification, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowWillCloseNotification,
 };
 use objc2_foundation::{
-    NSArray, NSAttributedStringKey, NSDictionary, NSNotification, NSNotificationCenter,
-    NSNotificationName, NSObject, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize,
-    NSString, NSTimer,
+    NSArray, NSAttributedStringKey, NSCopying, NSDictionary, NSNotification, NSNotificationCenter,
+    NSNotificationName, NSNumber, NSObject, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes,
+    NSSize, NSString, NSTimer,
 };
 use raw_window_handle::RawWindowHandle;
 
 use crate::Error;
-use crate::controller::{Controller, Surface};
+use crate::controller::{CARD_NAME, Controller, Item, ItemKind, Surface};
 use crate::guard::guard;
-use crate::layout::{self, Rect};
+use crate::layout::{self, Hit, Rect};
 use crate::paint::{Align, FontRole, Painter};
 use crate::theme::Rgba;
 
@@ -107,6 +119,9 @@ impl Panel {
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
         panel.setHasShadow(true);
         panel.setMovable(false);
+        // Never drawn, since the panel has no title bar. It is what a screen
+        // reader calls the window.
+        panel.setTitle(&NSString::from_str(CARD_NAME));
         panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
         panel.setCollectionBehavior(
             NSWindowCollectionBehavior::FullScreenAuxiliary
@@ -260,6 +275,54 @@ impl Surface for Panel {
             .as_ref()
             .map(|field| field.stringValue().to_string())
             .unwrap_or_default()
+    }
+
+    fn content_changed(&self) {
+        let inner = &self.0;
+        // The elements made for what was on the card are of no more use.
+        inner.view.ivars().spoken.borrow_mut().take();
+        if let Some(field) = inner.text_field.borrow().as_ref() {
+            // The text box is AppKit's own, so it can be read and typed
+            // into already. What it lacks is a name: the question it is for.
+            let label = inner
+                .link
+                .controller()
+                .and_then(|controller| controller.text_box_label())
+                .map(|label| NSString::from_str(&label));
+            field.setAccessibilityLabel(label.as_deref());
+            // The cell inside the field is what a screen reader reads.
+            if let Some(cell) = field.cell() {
+                cell.setAccessibilityLabel(label.as_deref());
+            }
+        }
+        let view: &AnyObject = &inner.view;
+        // SAFETY: an AppKit function, given the view whose contents changed
+        // and an AppKit constant.
+        unsafe { NSAccessibilityPostNotification(view, NSAccessibilityLayoutChangedNotification) };
+    }
+
+    fn announce(&self, text: &str) {
+        // AppKit wants an announcement to come from the app's main window.
+        let Some(host) = self.0.host.load() else {
+            return;
+        };
+        let said = NSString::from_str(text);
+        // Medium: said when the screen reader has finished what it is
+        // saying, without cutting it off.
+        let priority = NSNumber::new_isize(NSAccessibilityPriorityLevel::Medium.0);
+        // SAFETY: AppKit constants; the values are the string and the number
+        // AppKit expects for these two keys.
+        unsafe {
+            let keys: [&NSString; 2] = [NSAccessibilityAnnouncementKey, NSAccessibilityPriorityKey];
+            let values: [&AnyObject; 2] = [&said, &priority];
+            let info = NSDictionary::from_slices(&keys, &values);
+            let window: &AnyObject = &host;
+            NSAccessibilityPostNotificationWithUserInfo(
+                window,
+                NSAccessibilityAnnouncementRequestedNotification,
+                Some(&info),
+            );
+        }
     }
 }
 
@@ -498,8 +561,15 @@ impl CardPanel {
     }
 }
 
+/// What a screen reader was given for the card: the things on it, and the
+/// elements made for them.
+type Spoken = (Vec<Item>, Retained<NSArray<AnyObject>>);
+
 struct ViewIvars {
     link: Rc<Link>,
+    /// What a screen reader was last given. Kept until the card changes, so
+    /// that a screen reader's place on the card holds.
+    spoken: RefCell<Option<Spoken>>,
 }
 
 define_class!(
@@ -595,6 +665,51 @@ define_class!(
             self.setNeedsDisplay(true);
         }
 
+        /// To a screen reader the card is one thing with others inside it:
+        /// a group called "Survey".
+        #[unsafe(method(isAccessibilityElement))]
+        fn is_accessibility_element(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method_id(accessibilityRole))]
+        fn accessibility_role(&self) -> Option<Retained<NSString>> {
+            // SAFETY: an AppKit constant.
+            Some(unsafe { NSAccessibilityGroupRole }.copy())
+        }
+
+        #[unsafe(method_id(accessibilityLabel))]
+        fn accessibility_label(&self) -> Option<Retained<NSString>> {
+            Some(NSString::from_str(CARD_NAME))
+        }
+
+        /// What is inside the card.
+        #[unsafe(method_id(accessibilityChildren))]
+        fn accessibility_children(&self) -> Option<Retained<NSArray<AnyObject>>> {
+            guard(None, || Some(self.spoken_children()))
+        }
+
+        /// What is at a point on screen, for a screen reader that follows
+        /// the pointer or a finger: the thing of the card's that is there,
+        /// or else the card itself.
+        #[unsafe(method_id(accessibilityHitTest:))]
+        fn accessibility_hit_test(&self, point: NSPoint) -> Option<Retained<AnyObject>> {
+            guard(None, || {
+                for thing in self.spoken_children().iter() {
+                    // SAFETY: a message every accessibility element answers.
+                    let frame: NSRect = unsafe { msg_send![&*thing, accessibilityFrame] };
+                    let inside = point.x >= frame.origin.x
+                        && point.x < frame.origin.x + frame.size.width
+                        && point.y >= frame.origin.y
+                        && point.y < frame.origin.y + frame.size.height;
+                    if inside {
+                        return Some(thing);
+                    }
+                }
+                Some(plain(objc2::Message::retain(self)))
+            })
+        }
+
         /// The text box's action: Return was pressed in it.
         #[unsafe(method(pollbearSubmit:))]
         fn submit(&self, _sender: Option<&AnyObject>) {
@@ -617,9 +732,48 @@ define_class!(
 
 impl CardView {
     fn new(mtm: MainThreadMarker, link: Rc<Link>, frame: NSRect) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(ViewIvars { link });
+        let this = Self::alloc(mtm).set_ivars(ViewIvars {
+            link,
+            spoken: RefCell::new(None),
+        });
         // SAFETY: NSView's designated initializer.
         unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    /// What a screen reader finds inside the card: an element for each
+    /// thing the controller says is on it, and the text box where there is
+    /// one. They are made again only when what is on the card has changed.
+    fn spoken_children(&self) -> Retained<NSArray<AnyObject>> {
+        let items = self
+            .ivars()
+            .link
+            .controller()
+            .map(|controller| controller.items())
+            .unwrap_or_default();
+        if let Some((known, children)) = self.ivars().spoken.borrow().as_ref()
+            && *known == items
+        {
+            return children.clone();
+        }
+
+        let mut children: Vec<Retained<AnyObject>> = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            children.push(plain(CardElement::new(self.mtm(), self, item)));
+            if index == 0 {
+                // The text box comes straight after the question it answers.
+                // It is the card's only subview, and what a screen reader
+                // deals with is not the field's view but the cell inside
+                // it, which is what this asks AppKit for.
+                for subview in self.subviews().iter() {
+                    let view: &AnyObject = &subview;
+                    // SAFETY: an AppKit function, given a view.
+                    children.extend(unsafe { NSAccessibilityUnignoredDescendant(view) });
+                }
+            }
+        }
+        let children = NSArray::from_retained_slice(&children);
+        *self.ivars().spoken.borrow_mut() = Some((items, children.clone()));
+        children
     }
 
     /// Hand a pointer event to the controller, with the position in layout
@@ -655,6 +809,116 @@ impl CardView {
         self.effectiveAppearance()
             .bestMatchFromAppearancesWithNames(&names)
             .is_some_and(|best| best.isEqualToString(dark_aqua))
+    }
+}
+
+/// Any object, as the plain object that AppKit's lists hold.
+fn plain<T: objc2::Message>(object: Retained<T>) -> Retained<AnyObject> {
+    // SAFETY: every Objective-C object is an `AnyObject`.
+    unsafe { Retained::cast_unchecked(object) }
+}
+
+struct ElementIvars {
+    link: Rc<Link>,
+    view: Weak<CardView>,
+    /// Where the thing is on the card, in the view's own coordinates.
+    rect: NSRect,
+    /// What pressing it does. `None` for words that are only read.
+    hit: Option<Hit>,
+}
+
+define_class!(
+    // SAFETY:
+    // - NSAccessibilityElement is made to be subclassed, and the overrides
+    //   below answer what AppKit asks without changing what it may expect.
+    // - CardElement does not implement Drop.
+    #[unsafe(super(NSAccessibilityElement, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PollBearCardElement"]
+    #[ivars = ElementIvars]
+    struct CardElement;
+
+    impl CardElement {
+        /// Where this is on screen. Worked out each time it is asked, so
+        /// that it is right wherever the card and its host have got to.
+        #[unsafe(method(accessibilityFrame))]
+        fn accessibility_frame(&self) -> NSRect {
+            let nowhere = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
+            guard(nowhere, || {
+                let Some(view) = self.ivars().view.load() else {
+                    return nowhere;
+                };
+                let Some(window) = view.window() else {
+                    return nowhere;
+                };
+                window.convertRectToScreen(view.convertRect_toView(self.ivars().rect, None))
+            })
+        }
+
+        /// A screen reader pressed this.
+        #[unsafe(method(accessibilityPerformPress))]
+        fn perform_press(&self) -> bool {
+            guard(false, || {
+                let Some(hit) = self.ivars().hit else {
+                    return false;
+                };
+                let link = self.ivars().link.clone();
+                // On the next turn of the run loop: the press changes the
+                // card, which throws these very elements away, and that
+                // must not happen while AppKit is calling one of them.
+                run_after(
+                    0,
+                    Box::new(move || {
+                        if let Some(controller) = link.controller() {
+                            controller.press(hit);
+                        }
+                    }),
+                );
+                true
+            })
+        }
+    }
+);
+
+impl CardElement {
+    /// The element for `item`, which is on the card that `view` draws.
+    fn new(mtm: MainThreadMarker, view: &CardView, item: &Item) -> Retained<Self> {
+        let hit = match item.kind {
+            ItemKind::Button(hit) => Some(hit),
+            ItemKind::Text => None,
+        };
+        let this = Self::alloc(mtm).set_ivars(ElementIvars {
+            link: view.ivars().link.clone(),
+            view: Weak::new(view),
+            rect: NSRect::new(
+                NSPoint::new(item.rect.x, item.rect.y),
+                NSSize::new(item.rect.w, item.rect.h),
+            ),
+            hit,
+        });
+        // SAFETY: NSObject's initializer, which NSAccessibilityElement uses.
+        let element: Retained<Self> = unsafe { msg_send![super(this), init] };
+
+        let words = NSString::from_str(&item.label);
+        let parent: &AnyObject = view;
+        // SAFETY: AppKit constants, a string where AppKit expects one for a
+        // value, and the view these elements belong to as their parent.
+        unsafe {
+            match item.kind {
+                ItemKind::Button(_) => {
+                    element.setAccessibilityRole(Some(NSAccessibilityButtonRole));
+                    element.setAccessibilityLabel(Some(&words));
+                }
+                // Words to be read are a text's value, not its name.
+                ItemKind::Text => {
+                    element.setAccessibilityRole(Some(NSAccessibilityStaticTextRole));
+                    let value: &AnyObject = &words;
+                    element.setAccessibilityValue(Some(value));
+                }
+            }
+            element.setAccessibilityParent(Some(parent));
+        }
+        element
     }
 }
 

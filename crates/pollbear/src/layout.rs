@@ -149,7 +149,7 @@ impl Layout {
         }
     }
 
-    #[cfg(any(test, feature = "selftest"))]
+    /// Where `hit` is, if it is on the card in this phase.
     pub fn rect_of(&self, hit: Hit) -> Option<Rect> {
         match (self.phase, hit) {
             (Phase::Thanks, _) => None,

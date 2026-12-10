@@ -20,13 +20,14 @@
 | Tauri | passes | passes |
 | SwiftUI, through the C interface | passes | not applicable |
 
-"Passes" means the scripted checks (see below), 60 of them. They show a card,
+"Passes" means the scripted checks (see below), 65 of them. They show a card,
 look for its rounded edge and shadow, resize and move the host, click an
 answer, show a card from another thread, and make one listener panic on
 purpose. Then they leave the asking to rules: a card that waits for its event
 and its delay, quiet, asking once, and the gap between cards. They pick a
-score, pick from a stacked list, and type an answer into a follow-up. Last,
-they take the host through full size and minimise.
+score, pick from a stacked list, and type an answer into a follow-up. They
+read the card the way a screen reader does and press an answer through it.
+Last, they take the host through full size and minimise.
 After each step they confirm that the card is still pinned to the bottom-right
 corner and that the keyboard never left the host, except while the follow-up's
 text box was being typed into.
@@ -128,6 +129,28 @@ A follow-up comes after any answer unless you narrow it:
   focus, as it would be for any other window. It gets the keyboard back when
   they send, skip or close.
 - **A list shows eight answers at most**, and a score eleven numbers.
+
+## With a screen reader
+
+The card is drawn, not built from buttons, so it says what it holds.
+
+- **What is read:** the card is called "Survey". Inside it are the question,
+  each answer as a button, and Close. A score's first and last numbers are
+  read with the words for their ends ("0, Not likely"). A follow-up's text box
+  is named after its question.
+- **When a card goes up it is announced**, without moving the keyboard or the
+  screen reader's place.
+- **Answers can be pressed from the screen reader.** The card still never
+  takes the keyboard by itself.
+- **macOS:** VoiceOver finds the card as a group in a window of its own.
+- **Windows:** Narrator, NVDA and JAWS find real buttons and text, which the
+  card puts where it draws and which draw nothing themselves. If a screen
+  reader moves the keyboard onto one, Return and Space press it, Tab and the
+  arrow keys move on, and Escape hands the keyboard back to your window.
+
+Two limits: the words the card supplies itself ("Survey", "Close", "Skip",
+"Send", "Thanks") are English only, and there is not yet a way to reach the
+card with the keyboard alone, without a screen reader.
 
 ## Letting it pick the moment
 
@@ -243,7 +266,7 @@ bear?.onEvent { event in
 
 The package links a prebuilt library that is not in the repository. Build it
 once with `swift/build-xcframework.sh`: one file for Apple Silicon and Intel
-Macs, about 2.4 MB. `swift/vendor.sh <folder>` builds it and copies the whole
+Macs, about 2.5 MB. `swift/vendor.sh <folder>` builds it and copies the whole
 package into another project.
 
 ## Sending answers somewhere

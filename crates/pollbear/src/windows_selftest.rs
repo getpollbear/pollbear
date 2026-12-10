@@ -21,11 +21,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput, VK_RETURN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GW_OWNER, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetWindow,
-    GetWindowRect, GetWindowThreadProcessId, IsChild, IsWindowVisible, PW_RENDERFULLCONTENT,
-    PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetCursorPos, SetWindowPos, ShowWindow, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WindowFromPoint,
+    BM_CLICK, GA_ROOT, GW_CHILD, GW_HWNDNEXT, GW_OWNER, GetAncestor, GetClassNameW, GetClientRect,
+    GetForegroundWindow, GetWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsChild, IsWindowVisible, PW_RENDERFULLCONTENT, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursorPos,
+    SetWindowPos, ShowWindow, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WindowFromPoint,
 };
 
 use super::{Panel, rgb};
@@ -336,6 +336,65 @@ impl Panel {
         }
     }
 
+    /// What a screen reader is told is on the card, in order: what kind of
+    /// thing each is ("text", "button" or "edit") and what is said for it.
+    /// These are the card's own child windows, front to back, which is what
+    /// Windows builds its description of the card from.
+    pub(crate) fn debug_spoken(&self) -> Vec<(String, String)> {
+        let mut spoken: Vec<(String, String)> = Vec::new();
+        for child in self.children() {
+            let kind = match class_name(child).to_ascii_lowercase().as_str() {
+                "static" => "text".to_owned(),
+                "button" => "button".to_owned(),
+                "edit" => "edit".to_owned(),
+                other => other.to_owned(),
+            };
+            let words = match kind.as_str() {
+                // Windows names a text box after the text before it.
+                "edit" => match spoken.last() {
+                    Some((before, words)) if before == "text" => words.clone(),
+                    _ => String::new(),
+                },
+                // On a button "&&" is how "&" is written.
+                "button" => window_text(child).replace("&&", "&"),
+                _ => window_text(child),
+            };
+            spoken.push((kind, words));
+        }
+        spoken
+    }
+
+    /// Press the button a screen reader calls `words`, with the message a
+    /// screen reader's press ends up as. False if no button is called that.
+    pub(crate) fn debug_press_spoken(&self, words: &str) -> bool {
+        let button = self.children().into_iter().find(|child| {
+            class_name(*child).eq_ignore_ascii_case("button")
+                && window_text(*child).replace("&&", "&") == words
+        });
+        match button {
+            Some(button) => {
+                // SAFETY: Win32 call on a control of this panel's.
+                unsafe { SendMessageW(button, BM_CLICK, 0, 0) };
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The card's child windows, front to back.
+    fn children(&self) -> Vec<HWND> {
+        let mut children = Vec::new();
+        // SAFETY: Win32 queries; a dead handle just makes them return null.
+        unsafe {
+            let mut child = GetWindow(self.0.hwnd.get(), GW_CHILD);
+            while !child.is_null() && children.len() < 64 {
+                children.push(child);
+                child = GetWindow(child, GW_HWNDNEXT);
+            }
+        }
+        children
+    }
+
     /// Save a picture of the card. With its frame up, that is what is on
     /// screen where the two are: the card with its edge and shadow, over
     /// whatever is behind them. Without, it is the card's own window.
@@ -450,6 +509,14 @@ unsafe fn save_picture(
         path,
         crate::png::encode_rgb(width as u32, height as u32, &rgb),
     )
+}
+
+/// The text of `hwnd`: what a button or a static says.
+fn window_text(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 512];
+    // SAFETY: Win32 call writing at most `buffer.len()` UTF-16 units.
+    let length = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+    String::from_utf16_lossy(&buffer[..length.max(0) as usize])
 }
 
 /// The window class of `hwnd`, for diagnostics.

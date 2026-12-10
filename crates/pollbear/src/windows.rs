@@ -43,10 +43,11 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateDIBSection, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
     DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
     DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW,
-    EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect, FrameRect, GetDC, GetStockObject, GetTextMetricsW,
-    HBRUSH, HDC, HFONT, InvalidateRect, LineTo, MoveToEx, NULL_PEN, PAINTSTRUCT, PS_SOLID,
-    ReleaseDC, RoundRect, SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetTextColor, SetWindowRgn,
-    TEXTMETRICW, TRANSPARENT,
+    EndPaint, ExcludeClipRect, FW_NORMAL, FW_SEMIBOLD, FillRect, FrameRect, GetDC, GetStockObject,
+    GetTextMetricsW, HBRUSH, HDC, HFONT, InvalidateRect, LineTo, MoveToEx, NULL_PEN, PAINTSTRUCT,
+    PS_SOLID, RDW_INVALIDATE, RDW_NOCHILDREN, RedrawWindow, ReleaseDC, RoundRect, SRCCOPY,
+    ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, SetWindowRgn, TEXTMETRICW,
+    TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -54,23 +55,22 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThrea
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, SetActiveWindow, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
-    VK_RETURN,
+    GetFocus, GetKeyState, SetActiveWindow, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE, ES_AUTOHSCROLL,
     EVENT_OBJECT_LOCATIONCHANGE, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, GetAncestor, GetClientRect,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    HTTRANSPARENT, HideCaret, IDC_ARROW, IsChild, IsWindow, KillTimer, LoadCursorW, MA_ACTIVATE,
-    MA_NOACTIVATE, OBJID_WINDOW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowCaret,
-    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CHAR, WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
-    WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WNDPROC, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_POPUP, WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, HTTRANSPARENT, HideCaret, IDC_ARROW, IsChild, IsWindow, KillTimer,
+    LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE, OBJID_WINDOW, PostMessageW, RegisterClassW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowCaret, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CHAR,
+    WM_COMMAND, WM_CTLCOLOREDIT, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WNDPROC, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::Error;
@@ -81,6 +81,8 @@ use crate::layout::{self, Rect};
 use crate::paint::{Align, FontRole, Painter};
 use crate::theme::{Rgba, Theme};
 
+#[path = "windows_access.rs"]
+mod access;
 #[cfg(feature = "selftest")]
 #[path = "windows_selftest.rs"]
 mod selftest_hooks;
@@ -160,6 +162,9 @@ struct Inner {
     /// What the frame's picture was last drawn for: the card's size in
     /// pixels, the screen's scale, and dark or light.
     frame_for: Cell<Option<(i32, i32, u64, bool)>>,
+    /// The controls put on the card for a screen reader to find, in reading
+    /// order. See `windows_access.rs`.
+    ghosts: RefCell<Vec<access::Ghost>>,
 }
 
 pub(crate) struct Panel(Rc<Inner>);
@@ -191,9 +196,10 @@ impl Panel {
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 class.as_ptr(),
                 null(),
-                // Clip children: the text box is a window inside this one,
-                // and the card must not paint over it.
-                WS_POPUP | WS_CLIPCHILDREN,
+                // Not WS_CLIPCHILDREN: the controls put on the card for a
+                // screen reader draw nothing, so the card has to draw under
+                // them. It keeps clear of the text box by itself.
+                WS_POPUP,
                 0,
                 0,
                 10,
@@ -244,6 +250,7 @@ impl Panel {
                 focus_before: Cell::new(null_mut()),
                 frame: Cell::new(frame),
                 frame_for: Cell::new(None),
+                ghosts: RefCell::new(Vec::new()),
             });
 
             // The window procedures find their panel through this pointer.
@@ -325,10 +332,10 @@ impl Surface for Panel {
         inner.size.set((width, height));
         inner.shown.set(true);
         inner.pin();
+        inner.invalidate();
         // SAFETY: Win32 calls on our own windows.
         unsafe {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            InvalidateRect(hwnd, null(), 0);
             let frame = inner.frame.get();
             if !frame.is_null() {
                 // Shown without being activated, straight under the card.
@@ -446,6 +453,16 @@ impl Surface for Panel {
 
     fn hide_text_box(&self) {
         self.0.remove_text_box(true);
+    }
+
+    fn content_changed(&self) {
+        self.0.rebuild_ghosts();
+    }
+
+    fn announce(&self, _text: &str) {
+        // What is said is the card's name, which `content_changed` has just
+        // set to what the card is asking.
+        self.0.alert();
     }
 
     fn text_box_text(&self) -> String {
@@ -803,8 +820,10 @@ impl Inner {
     fn invalidate(&self) {
         let hwnd = self.hwnd.get();
         if !hwnd.is_null() {
+            // The card only, not the controls on it: the text box draws
+            // itself and would flicker if it were told to each time.
             // SAFETY: Win32 call on our own window.
-            unsafe { InvalidateRect(hwnd, null(), 0) };
+            unsafe { RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_NOCHILDREN) };
         }
     }
 
@@ -867,6 +886,25 @@ impl Inner {
                 controller.paint(self.dark.get(), &mut painter);
             }
 
+            // The text box draws itself. Keep off it.
+            let edit = self.edit.get();
+            if !edit.is_null() {
+                let mut rect: RECT = zeroed();
+                GetWindowRect(edit, &mut rect);
+                let (mut top_left, mut bottom_right) = (
+                    POINT {
+                        x: rect.left,
+                        y: rect.top,
+                    },
+                    POINT {
+                        x: rect.right,
+                        y: rect.bottom,
+                    },
+                );
+                ScreenToClient(hwnd, &mut top_left);
+                ScreenToClient(hwnd, &mut bottom_right);
+                ExcludeClipRect(dc, top_left.x, top_left.y, bottom_right.x, bottom_right.y);
+            }
             BitBlt(dc, 0, 0, width, height, buffer_dc, 0, 0, SRCCOPY);
             SelectObject(buffer_dc, previous);
             DeleteObject(bitmap);
@@ -890,8 +928,10 @@ impl Drop for Inner {
                 // messages, and this panel is past being found by them.
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
-            // The text box clears its own back-pointer before it goes.
+            // The text box clears its own back-pointer before it goes, and
+            // so do the controls put up for a screen reader.
             self.remove_text_box(false);
+            self.remove_ghosts();
             let frame = self.frame.replace(null_mut());
             if !frame.is_null() {
                 SetWindowLongPtrW(frame, GWLP_USERDATA, 0);
@@ -1286,8 +1326,16 @@ unsafe extern "system" fn edit_proc(
             inner.soon(|controller| controller.text_cancelled());
             Some(0)
         }
-        // The control beeps if it is handed Return or Escape as a character.
-        WM_CHAR if wparam == 0x0D || wparam == 0x1B => Some(0),
+        // Tab moves on to the buttons, as it would in a dialog.
+        WM_KEYDOWN if wparam == usize::from(VK_TAB) => {
+            // SAFETY: Win32 query. A negative state means held down.
+            let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
+            inner.focus_step(hwnd, !shift);
+            Some(0)
+        }
+        // The control beeps if it is handed Return, Escape or Tab as a
+        // character.
+        WM_CHAR if wparam == 0x0D || wparam == 0x1B || wparam == 0x09 => Some(0),
         // A click in the box is the one click that may take the keyboard.
         WM_MOUSEACTIVATE => Some(MA_ACTIVATE as LRESULT),
         WM_LBUTTONDOWN => {

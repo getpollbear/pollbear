@@ -576,6 +576,81 @@ pub(crate) fn run(controller: Rc<Controller>, handle: PollBear, host: String) {
                     t.check("the card goes away after the follow-up", !s.panel_visible, s);
                 },
             },
+            // What a screen reader is told, and what it can do. The card is
+            // read and pressed through the system's own accessibility
+            // calls, not through anything of PollBear's.
+            Stage {
+                act: |t| t.controller.show(with_follow_up()),
+                settle_ms: 500,
+                check: |t, _| {
+                    let spoken = t.controller.surface().debug_spoken();
+                    t.check_with(
+                        "a screen reader is told what is on the card",
+                        said(&spoken)
+                            == [
+                                ("text", "How was that export?"),
+                                ("button", "Bad"),
+                                ("button", "Fine"),
+                                ("button", "Good"),
+                                ("button", "Close"),
+                            ],
+                        format!("spoken={spoken:?}"),
+                    );
+                },
+            },
+            Stage {
+                act: |t| {
+                    t.mark_events();
+                    let pressed = t.controller.surface().debug_press_spoken("Bad");
+                    t.note("pressed", pressed.to_string());
+                },
+                settle_ms: 700,
+                check: |t, s| {
+                    let since = t.events_since_mark();
+                    t.check_with(
+                        "a screen reader can press an answer",
+                        matches!(
+                            since.as_slice(),
+                            [Event::Answered(answer)]
+                                if answer.value
+                                    == AnswerValue::Choice { index: 0, label: "Bad".to_owned() }
+                        ),
+                        format!("since={since:?}"),
+                    );
+                    let spoken = t.controller.surface().debug_spoken();
+                    t.check_with(
+                        "the follow-up and its text box are described too",
+                        said(&spoken)
+                            == [
+                                ("text", "What went wrong?"),
+                                ("edit", "What went wrong?"),
+                                ("button", "Skip"),
+                                ("button", "Send"),
+                                ("button", "Close"),
+                            ],
+                        format!("spoken={spoken:?}"),
+                    );
+                    t.check(
+                        "pressing for a screen reader does not take the keyboard",
+                        !s.panel_has_focus && s.host_has_focus == t.host_had_focus.get(),
+                        s,
+                    );
+                },
+            },
+            Stage {
+                act: |t| {
+                    t.controller.surface().debug_press_spoken("Skip");
+                },
+                settle_ms: 600,
+                check: |t, _| {
+                    let spoken = t.controller.surface().debug_spoken();
+                    t.check_with(
+                        "the thank-you is read out as well",
+                        said(&spoken) == [("text", "Thanks")],
+                        format!("spoken={spoken:?}"),
+                    );
+                },
+            },
             // Back to showing by hand, for the window-state stages.
             Stage {
                 act: |t| t.controller.show(survey()),
@@ -661,6 +736,15 @@ const RULE_DELAY_MS: u64 = 1500;
 
 fn survey() -> Survey {
     Survey::choice("selftest", "How was that export?", ["Bad", "Fine", "Good"])
+}
+
+/// What a screen reader was told, in a form that can be compared with what
+/// it should have been told.
+fn said(spoken: &[(String, String)]) -> Vec<(&str, &str)> {
+    spoken
+        .iter()
+        .map(|(kind, words)| (kind.as_str(), words.as_str()))
+        .collect()
 }
 
 /// A question with a follow-up for anyone who picks the first answer.

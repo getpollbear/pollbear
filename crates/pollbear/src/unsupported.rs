@@ -55,6 +55,14 @@ impl Panel {
         (false, "unsupported platform".to_owned())
     }
 
+    pub(crate) fn debug_spoken(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    pub(crate) fn debug_press_spoken(&self, _words: &str) -> bool {
+        false
+    }
+
     pub(crate) fn debug_render_png(&self, _path: &Path) -> io::Result<()> {
         Err(io::Error::other("unsupported platform"))
     }
