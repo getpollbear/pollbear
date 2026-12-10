@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
+    paths-ignore: ["**.md", "docs/**"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
 
 # Each self-test step launches a spike host with POLLBEAR_SELFTEST set. The
@@ -32,15 +34,19 @@ jobs:
       - name: Unit tests
         run: cargo test -p pollbear
 
+      # One build for every host. The self-test steps run the binaries it
+      # produces directly: `cargo run -p <one host>` would resolve features
+      # for that host alone and rebuild most of its dependencies.
       - name: Build
-        run: cargo build -p pollbear-ffi -p host-winit -p host-egui -p host-iced -p host-tauri
+        run: cargo build --locked -p pollbear-ffi -p host-winit -p host-egui -p host-iced -p host-tauri
 
       - name: Self-test, winit
         timeout-minutes: 3
         env:
           POLLBEAR_SELFTEST: "1"
           POLLBEAR_SELFTEST_FULL: "1"
-        run: cargo run -p host-winit
+        shell: bash
+        run: ./target/debug/host-winit
 
       # The hosts below need a graphics adapter or a webview, which a hosted
       # runner may not provide. They run even if an earlier one failed, so
@@ -51,7 +57,8 @@ jobs:
         env:
           POLLBEAR_SELFTEST: "1"
           POLLBEAR_SELFTEST_FULL: "1"
-        run: cargo run -p host-egui
+        shell: bash
+        run: ./target/debug/host-egui
 
       - name: Self-test, iced
         if: ${{ !cancelled() }}
@@ -59,7 +66,8 @@ jobs:
         env:
           POLLBEAR_SELFTEST: "1"
           POLLBEAR_SELFTEST_FULL: "1"
-        run: cargo run -p host-iced
+        shell: bash
+        run: ./target/debug/host-iced
 
       - name: Self-test, Tauri
         if: ${{ !cancelled() }}
@@ -67,7 +75,8 @@ jobs:
         env:
           POLLBEAR_SELFTEST: "1"
           POLLBEAR_SELFTEST_FULL: "1"
-        run: cargo run -p host-tauri
+        shell: bash
+        run: ./target/debug/host-tauri
 
       - name: Self-test, SwiftUI
         if: ${{ !cancelled() && runner.os == 'macOS' }}

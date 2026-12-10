@@ -12,16 +12,16 @@ window without using that app's UI toolkit and without taking focus?
 
 | Host | macOS | Windows |
 |---|---|---|
-| winit | 18 of 18 checks pass | compiles, not run yet |
-| egui (eframe) | 18 of 18 | compiles, not run yet |
-| iced | 18 of 18 | compiles, not run yet |
-| Tauri | 18 of 18 | not built yet (needs a Windows machine) |
-| SwiftUI, through the C interface | 18 of 18 | not applicable |
+| winit | 21 of 21 checks pass | compiles, not run yet |
+| egui (eframe) | 21 of 21 | compiles, not run yet |
+| iced | 21 of 21 | compiles, not run yet |
+| Tauri | 21 of 21 | not built yet (needs a Windows machine) |
+| SwiftUI, through the C interface | 21 of 21 | not applicable |
 
 The checks are scripted (see below). They show a card, resize and move the
-host, take it through fullscreen and minimise, click an answer, and confirm
-after each step that the card is still pinned to the bottom-right corner and
-that keyboard focus never left the host.
+host, click an answer, then take the host through full size and minimise, and
+confirm after each step that the card is still pinned to the bottom-right
+corner and that keyboard focus never left the host.
 
 The Windows panel in `crates/pollbear/src/windows.rs` type-checks against the
 Windows API but has never been run. The CI workflow runs the same scripted

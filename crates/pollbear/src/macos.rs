@@ -214,14 +214,31 @@ impl Panel {
         }
     }
 
-    /// Post a real mouse-down/mouse-up pair to the application's event queue,
-    /// aimed at the card. It travels the same `sendEvent:` path as a click
-    /// from the window server.
-    pub(crate) fn debug_click(&self, hit: Hit) {
-        let inner = &self.0;
-        let Some(rect) = inner.state.borrow().layout.rect_of(hit) else {
+    /// Put the host fully on screen, clear of the menu bar and Dock, at about
+    /// the given size.
+    pub(crate) fn debug_place_host(&self, width: f64, height: f64) {
+        let Some(host) = self.0.host.load() else {
             return;
         };
+        let Some(screen) = host.screen() else {
+            return;
+        };
+        let visible = screen.visibleFrame();
+        let width = width.min(visible.size.width - 80.0);
+        let height = height.min(visible.size.height - 80.0);
+        let origin = NSPoint::new(
+            visible.origin.x + 40.0,
+            visible.origin.y + visible.size.height - 40.0 - height,
+        );
+        host.setFrame_display(NSRect::new(origin, NSSize::new(width, height)), true);
+    }
+
+    /// Post a real mouse-down/mouse-up pair to the application's event queue,
+    /// aimed at the card. It travels the same `sendEvent:` path as a click
+    /// from the window server. Returns a note on how the click was delivered.
+    pub(crate) fn debug_click(&self, hit: Hit) -> Option<String> {
+        let inner = &self.0;
+        let rect = inner.state.borrow().layout.rect_of(hit)?;
         let (cx, cy) = rect.center();
         let in_window = inner.view.convertPoint_toView(NSPoint::new(cx, cy), None);
         let app = NSApplication::sharedApplication(inner.mtm);
@@ -242,6 +259,7 @@ impl Panel {
                 app.postEvent_atStart(&event, false);
             }
         }
+        Some("posted to the application's event queue".to_owned())
     }
 
     /// Render the card's own pixels to a PNG. Needs no screen-recording

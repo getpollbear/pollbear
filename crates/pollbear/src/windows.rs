@@ -31,9 +31,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DT_CALCRECT,
     DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER,
     DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect,
-    FrameRect, GetDC, GetStockObject, HDC, HFONT, InvalidateRect, LineTo, MoveToEx, NULL_PEN,
-    PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SRCCOPY, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    FrameRect, GetDC, GetMonitorInfoW, GetStockObject, HDC, HFONT, InvalidateRect, LineTo,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, MoveToEx, NULL_PEN, PAINTSTRUCT,
+    PS_SOLID, ReleaseDC, RoundRect, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -46,14 +46,15 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, EVENT_OBJECT_LOCATIONCHANGE,
-    GA_ROOT, GW_OWNER, GWLP_USERDATA, GetAncestor, GetClientRect, GetForegroundWindow, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IDC_ARROW, IsWindow,
-    IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, OBJID_WINDOW, PostMessageW,
-    RegisterClassW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
+    GA_ROOT, GW_OWNER, GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect,
+    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    IDC_ARROW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, OBJID_WINDOW,
+    PostMessageW, RegisterClassW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT, WM_DPICHANGED,
     WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
     WM_PAINT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WindowFromPoint,
 };
 
 use crate::layout::{self, Hit, Layout, Phase, Rect};
@@ -297,26 +298,70 @@ impl Panel {
         unsafe { ShowWindow(self.0.owner, if on { SW_MINIMIZE } else { SW_RESTORE }) };
     }
 
+    /// Put the host fully inside its monitor's work area (clear of the
+    /// taskbar) at about the given size.
+    pub(crate) fn debug_place_host(&self, width: f64, height: f64) {
+        let inner = &self.0;
+        let scale = inner.scale();
+        // SAFETY: Win32 calls with a fully initialised MONITORINFO.
+        unsafe {
+            let monitor = MonitorFromWindow(inner.owner, MONITOR_DEFAULTTONEAREST);
+            let mut info: MONITORINFO = zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return;
+            }
+            let work = info.rcWork;
+            let pad = (40.0 * scale).round() as i32;
+            let width = ((width * scale).round() as i32).min(work.right - work.left - 2 * pad);
+            let height = ((height * scale).round() as i32).min(work.bottom - work.top - 2 * pad);
+            SetWindowPos(
+                inner.owner,
+                null_mut(),
+                work.left + pad,
+                work.top + pad,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     /// Click the card with real input: move the cursor over the control and
     /// send a button press through the system input queue, so activation
-    /// rules apply exactly as they do for a person. Falls back to posting the
-    /// mouse messages if the system refuses injected input.
-    pub(crate) fn debug_click(&self, hit: Hit) {
+    /// rules apply exactly as they do for a person.
+    ///
+    /// If another window covers that point a real click would land on it
+    /// instead, so the mouse messages are posted straight to the card. The
+    /// same happens if the system refuses injected input. Returns a note on
+    /// which path was taken.
+    pub(crate) fn debug_click(&self, hit: Hit) -> Option<String> {
         let inner = &self.0;
         let hwnd = inner.hwnd.get();
-        let Some(rect) = inner.state.borrow().layout.rect_of(hit) else {
-            return;
-        };
+        let rect = inner.state.borrow().layout.rect_of(hit)?;
         let scale = inner.scale();
         let (cx, cy) = rect.center();
         let (x, y) = ((cx * scale).round() as i32, (cy * scale).round() as i32);
+        let lparam = ((y as u32 & 0xFFFF) << 16 | (x as u32 & 0xFFFF)) as LPARAM;
 
         // SAFETY: Win32 calls; INPUT is plain data.
         unsafe {
             let mut screen = POINT { x, y };
             ClientToScreen(hwnd, &mut screen);
-            SetCursorPos(screen.x, screen.y);
 
+            let top = WindowFromPoint(screen);
+            if top != hwnd {
+                PostMessageW(hwnd, WM_LBUTTONDOWN, 1, lparam);
+                PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam);
+                return Some(format!(
+                    "posted messages: screen point {},{} is covered by a '{}' window",
+                    screen.x,
+                    screen.y,
+                    class_name(top)
+                ));
+            }
+
+            SetCursorPos(screen.x, screen.y);
             let button = |flags| INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
@@ -337,10 +382,14 @@ impl Panel {
                 size_of::<INPUT>() as i32,
             );
             if sent != inputs.len() as u32 {
-                let lparam = ((y as u32 & 0xFFFF) << 16 | (x as u32 & 0xFFFF)) as LPARAM;
                 PostMessageW(hwnd, WM_LBUTTONDOWN, 1, lparam);
                 PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam);
+                return Some("posted messages: the system refused injected input".to_owned());
             }
+            Some(format!(
+                "real input at screen point {},{}",
+                screen.x, screen.y
+            ))
         }
     }
 
@@ -999,6 +1048,14 @@ fn system_uses_dark() -> bool {
         )
     };
     status == 0 && data == 0
+}
+
+/// The window class of `hwnd`, for diagnostics.
+fn class_name(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 128];
+    // SAFETY: Win32 call writing at most `buffer.len()` UTF-16 units.
+    let length = unsafe { GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+    String::from_utf16_lossy(&buffer[..length.max(0) as usize])
 }
 
 fn wide(s: &str) -> Vec<u16> {

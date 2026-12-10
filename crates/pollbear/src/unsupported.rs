@@ -39,7 +39,11 @@ impl Panel {
 
     pub(crate) fn debug_set_minimized(&self, _on: bool) {}
 
-    pub(crate) fn debug_click(&self, _hit: Hit) {}
+    pub(crate) fn debug_place_host(&self, _width: f64, _height: f64) {}
+
+    pub(crate) fn debug_click(&self, _hit: Hit) -> Option<String> {
+        None
+    }
 
     pub(crate) fn debug_render_png(&self, _path: &Path) -> io::Result<()> {
         Err(io::Error::other("unsupported platform"))

@@ -9,7 +9,7 @@
 //!
 //! Environment:
 //! - `POLLBEAR_SELFTEST`       run the script (checked by the host)
-//! - `POLLBEAR_SELFTEST_FULL`  also go through fullscreen/maximise and minimise
+//! - `POLLBEAR_SELFTEST_FULL`  also go through full size and minimise
 //! - `POLLBEAR_SELFTEST_OUT`   also write the report to this file
 //! - `POLLBEAR_SELFTEST_PNG`   path prefix for pictures of the card itself
 
@@ -55,14 +55,17 @@ pub(crate) fn run(panel: Panel, host: String) {
     });
 
     let mut stages = vec![
+        // Start from a known place: fully on screen and clear of the taskbar
+        // or Dock, with room for the resize and move below. Without this a
+        // small screen can leave the card under the taskbar, where a click
+        // lands on the taskbar instead.
         Stage {
-            act: |t| {
-                let events = t.events.clone();
-                t.panel.show(
-                    Card::new("How was that export?", ["Bad", "Fine", "Good"]),
-                    Box::new(move |event| events.borrow_mut().push(event)),
-                );
-            },
+            act: |t| t.panel.debug_place_host(800.0, 560.0),
+            settle_ms: 600,
+            check: |_, _| {},
+        },
+        Stage {
+            act: show_card,
             settle_ms: 700,
             check: |t, s| {
                 t.note("app_active", s.app_active.to_string());
@@ -75,77 +78,23 @@ pub(crate) fn run(panel: Panel, host: String) {
             },
         },
         Stage {
-            act: |t| t.panel.debug_resize_host(140.0, 90.0),
+            act: |t| t.panel.debug_resize_host(80.0, 50.0),
             settle_ms: 700,
             check: |t, s| t.check("card stays pinned after the host is resized", s.pinned, s),
         },
         Stage {
-            act: |t| t.panel.debug_move_host(70.0, 50.0),
+            act: |t| t.panel.debug_move_host(40.0, 30.0),
             settle_ms: 700,
             check: |t, s| t.check("card stays pinned after the host is moved", s.pinned, s),
         },
-    ];
-
-    if std::env::var_os("POLLBEAR_SELFTEST_FULL").is_some() {
-        stages.extend([
-            Stage {
-                act: |t| t.panel.debug_set_zoomed(true),
-                settle_ms: 2500,
-                check: |t, s| {
-                    t.check(
-                        "card is on screen with the host fullscreen",
-                        s.panel_visible,
-                        s,
-                    );
-                    t.check("card is pinned with the host fullscreen", s.pinned, s);
-                },
-            },
-            Stage {
-                act: |t| t.panel.debug_set_zoomed(false),
-                settle_ms: 2500,
-                check: |t, s| {
-                    t.check(
-                        "card is on screen after leaving fullscreen",
-                        s.panel_visible,
-                        s,
-                    );
-                    t.check("card is pinned after leaving fullscreen", s.pinned, s);
-                },
-            },
-            Stage {
-                act: |t| t.panel.debug_set_minimized(true),
-                settle_ms: 1800,
-                check: |t, s| {
-                    t.check(
-                        "card leaves the screen with a minimised host",
-                        !s.panel_visible,
-                        s,
-                    );
-                },
-            },
-            Stage {
-                act: |t| t.panel.debug_set_minimized(false),
-                settle_ms: 1800,
-                check: |t, s| {
-                    t.check(
-                        "card comes back when the host is restored",
-                        s.panel_visible,
-                        s,
-                    );
-                    t.check("card is pinned after the host is restored", s.pinned, s);
-                    // Restoring can change which window has focus, so take a
-                    // new baseline for the click check.
-                    t.host_had_focus.set(s.host_has_focus);
-                },
-            },
-        ]);
-    }
-
-    stages.extend([
+        // The click comes before the window-state stages below, while the
+        // host still has the focus it started with.
         Stage {
             act: |t| {
                 t.render("question");
-                t.panel.debug_click(Hit::Option(2));
+                if let Some(how) = t.panel.debug_click(Hit::Option(2)) {
+                    t.note("click", how);
+                }
             },
             settle_ms: 700,
             check: |t, s| {
@@ -184,13 +133,89 @@ pub(crate) fn run(panel: Panel, host: String) {
                 );
             },
         },
-    ]);
+    ];
+
+    if std::env::var_os("POLLBEAR_SELFTEST_FULL").is_some() {
+        stages.extend([
+            Stage {
+                act: show_card,
+                settle_ms: 700,
+                check: |t, s| {
+                    t.check("card can be shown a second time", s.panel_visible, s);
+                    t.check("card is pinned when shown again", s.pinned, s);
+                },
+            },
+            // Full size is native fullscreen on macOS and maximised on Windows.
+            Stage {
+                act: |t| t.panel.debug_set_zoomed(true),
+                settle_ms: 2500,
+                check: |t, s| {
+                    t.check(
+                        "card is on screen with the host at full size",
+                        s.panel_visible,
+                        s,
+                    );
+                    t.check("card is pinned with the host at full size", s.pinned, s);
+                },
+            },
+            Stage {
+                act: |t| t.panel.debug_set_zoomed(false),
+                settle_ms: 2500,
+                check: |t, s| {
+                    t.check(
+                        "card is on screen after leaving full size",
+                        s.panel_visible,
+                        s,
+                    );
+                    t.check("card is pinned after leaving full size", s.pinned, s);
+                },
+            },
+            Stage {
+                act: |t| t.panel.debug_set_minimized(true),
+                settle_ms: 1800,
+                check: |t, s| {
+                    t.check(
+                        "card leaves the screen with a minimised host",
+                        !s.panel_visible,
+                        s,
+                    );
+                },
+            },
+            Stage {
+                act: |t| t.panel.debug_set_minimized(false),
+                settle_ms: 1800,
+                check: |t, s| {
+                    t.check(
+                        "card comes back when the host is restored",
+                        s.panel_visible,
+                        s,
+                    );
+                    t.check("card is pinned after the host is restored", s.pinned, s);
+                },
+            },
+            Stage {
+                act: |t| t.panel.hide(),
+                settle_ms: 400,
+                check: |t, s| {
+                    t.check("card goes away when the host hides it", !s.panel_visible, s);
+                },
+            },
+        ]);
+    }
 
     // Let the host finish putting its window on screen first.
     let stages = Rc::new(stages);
     let first = test.clone();
     test.panel
         .after(700, Box::new(move || run_stage(first, stages, 0)));
+}
+
+fn show_card(test: &Test) {
+    let events = test.events.clone();
+    test.panel.show(
+        Card::new("How was that export?", ["Bad", "Fine", "Good"]),
+        Box::new(move |event| events.borrow_mut().push(event)),
+    );
 }
 
 fn run_stage(test: Rc<Test>, stages: Rc<Vec<Stage>>, index: usize) {
