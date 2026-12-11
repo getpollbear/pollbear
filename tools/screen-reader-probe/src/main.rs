@@ -11,8 +11,6 @@
 //! through the older interface must bring up the thank-you.
 //!
 //! It prints everything it is told and exits with 1 if anything is missing.
-//! Afterwards it starts the host again with parts of the card's hidden
-//! controls left out, and prints what is found then, for comparison only.
 
 #[cfg(windows)]
 mod probe;

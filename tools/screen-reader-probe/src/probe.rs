@@ -72,35 +72,6 @@ pub fn run() -> i32 {
 
     let problems = whole_card(&automation, &host);
 
-    // The same card with parts of its hidden controls left out. Nothing
-    // here counts; it is to see what each part does to what is found.
-    for (parts, what) in [
-        (
-            "bare",
-            "neither cut to nothing nor with PollBear's procedure in front",
-        ),
-        (
-            "cut",
-            "cut to nothing, without PollBear's procedure in front",
-        ),
-        (
-            "fronted",
-            "with PollBear's procedure in front, not cut to nothing",
-        ),
-    ] {
-        println!();
-        println!("for comparison, the hidden controls {what}:");
-        let mut child = start(&host, Some(parts));
-        if let Some(card) = find_card(child.id()) {
-            let _ = describe(&automation, card);
-            let _ = describe_older(card);
-        } else {
-            println!("  the card was not found");
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
     println!();
     if problems.is_empty() {
         println!("a screen reader finds everything and can press it");
@@ -117,7 +88,7 @@ pub fn run() -> i32 {
 /// skip it, read the thank-you. Returns what was wrong.
 fn whole_card(automation: &IUIAutomation, host: &str) -> Vec<String> {
     let mut problems = Vec::new();
-    let mut child = start(host, None);
+    let mut child = start(host);
     let Some(card) = find_card(child.id()) else {
         let _ = child.kill();
         let _ = child.wait();
@@ -241,14 +212,9 @@ fn whole_card(automation: &IUIAutomation, host: &str) -> Vec<String> {
     problems
 }
 
-/// Start the host and give its card time to come up. `parts` leaves parts
-/// of the card's hidden controls out; see `windows_access.rs`.
-fn start(host: &str, parts: Option<&str>) -> Child {
-    let mut command = Command::new(host);
-    if let Some(parts) = parts {
-        command.env("POLLBEAR_GHOSTS", parts);
-    }
-    let child = command.spawn().expect("start the host");
+/// Start the host and give its card time to come up.
+fn start(host: &str) -> Child {
+    let child = Command::new(host).spawn().expect("start the host");
     sleep(Duration::from_secs(6));
     child
 }
