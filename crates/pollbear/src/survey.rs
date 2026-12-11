@@ -17,7 +17,9 @@ use crate::rules::Rule;
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Survey {
+    /// Your own stable name for this survey. Results are grouped by it.
     pub id: String,
+    /// The question on the card.
     pub question: Question,
     /// One more thing to ask once the question is answered.
     pub follow_up: Option<FollowUp>,
@@ -27,6 +29,8 @@ pub struct Survey {
 }
 
 impl Survey {
+    /// A survey that asks `question`. [`Survey::choice`] and
+    /// [`Survey::score`] are shorter for the usual cases.
     pub fn new(id: impl Into<String>, question: Question) -> Self {
         Self {
             id: id.into(),
@@ -109,7 +113,9 @@ impl Survey {
 pub struct Question {
     /// Stable within its survey. Defaults to `"q1"`.
     pub id: String,
+    /// The words of the question.
     pub text: String,
+    /// How it is answered.
     pub kind: QuestionKind,
 }
 
@@ -173,6 +179,7 @@ impl Question {
         self
     }
 
+    /// Report answers to this question under `id`, in place of `"q1"`.
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = id.into();
         self
@@ -224,17 +231,25 @@ impl Question {
     }
 }
 
+/// How a question is answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum QuestionKind {
     /// One-click answers, in a row or stacked.
-    Choice { options: Vec<String> },
+    Choice {
+        /// What is written on each answer, in order.
+        options: Vec<String>,
+    },
     /// A row of numbers, `min` to `max`, with optional words for each end.
     #[non_exhaustive]
     Score {
+        /// The lowest number.
         min: u32,
+        /// The highest number.
         max: u32,
+        /// Words shown under the low end, if any.
         low_label: Option<String>,
+        /// Words shown under the high end, if any.
         high_label: Option<String>,
     },
 }
@@ -242,9 +257,10 @@ pub enum QuestionKind {
 /// One more thing to ask once the question is answered: a few words, typed.
 ///
 /// The card swaps its buttons for a small text box. It takes the keyboard
-/// only when the person clicks into it, and gives it back when they send,
-/// skip or close. The first answer is reported as soon as it is given, so
-/// it is kept even if the follow-up is skipped.
+/// only when the person puts it there, by a click or with a screen reader,
+/// and gives it back when they send, skip or close. The first answer is
+/// reported as soon as it is given, so it is kept even if the follow-up is
+/// skipped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FollowUp {
@@ -308,6 +324,7 @@ impl FollowUp {
         self
     }
 
+    /// Report what is typed here under `id`, in place of `"q2"`.
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = id.into();
         self
@@ -329,9 +346,14 @@ impl FollowUp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Answer {
+    /// The id of the survey that was answered.
     pub survey_id: String,
+    /// Which of its questions: `"q1"` for the question and `"q2"` for a
+    /// follow-up, unless you named them otherwise.
     pub question_id: String,
+    /// What was answered.
     pub value: AnswerValue,
+    /// When, by this machine's clock.
     pub answered_at: SystemTime,
 }
 
@@ -362,15 +384,28 @@ impl Answer {
     }
 }
 
+/// What was answered: an option, a number, or typed words.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AnswerValue {
     /// The option at `index` of a [`QuestionKind::Choice`].
-    Choice { index: usize, label: String },
+    Choice {
+        /// Its place among the options, counting from zero.
+        index: usize,
+        /// What was written on it.
+        label: String,
+    },
     /// The number picked from a [`QuestionKind::Score`].
-    Score { score: u32 },
+    Score {
+        /// The number.
+        score: u32,
+    },
     /// The words typed into a [`FollowUp`].
-    Text { text: String },
+    Text {
+        /// The words, with the space around them trimmed, cut off at 1000
+        /// characters.
+        text: String,
+    },
 }
 
 /// What happened to a card.
@@ -383,16 +418,20 @@ pub enum AnswerValue {
 pub enum Event {
     /// The card went up, whether a rule asked for it or the app did.
     Shown {
+        /// The id of the survey on the card.
         survey_id: String,
     },
+    /// They answered the question, or its follow-up.
     Answered(Answer),
     /// They closed the card without answering.
     Dismissed {
+        /// The id of the survey that was on the card.
         survey_id: String,
     },
 }
 
 impl Event {
+    /// The id of the survey this happened to.
     pub fn survey_id(&self) -> &str {
         match self {
             Event::Shown { survey_id } => survey_id,
@@ -413,6 +452,7 @@ impl Event {
 ///
 /// For a plain closure use [`PollBear::on_event`](crate::PollBear::on_event).
 pub trait Sink: Send + 'static {
+    /// Something happened to a card.
     fn event(&mut self, event: &Event);
 }
 
@@ -422,6 +462,7 @@ pub trait Sink: Send + 'static {
 /// from a source is asked when its rule allows, and can be shown by id with
 /// [`PollBear::show_id`](crate::PollBear::show_id).
 pub trait Source: Send + 'static {
+    /// Every survey this source has. Read once, when the source is added.
     fn surveys(&self) -> Vec<Survey>;
 }
 

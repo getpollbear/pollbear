@@ -116,9 +116,10 @@ void pollbear_survey_set_score_labels(PollBearSurvey *survey,
 
 /* Ask one more thing, answered in a few typed words, once the question is
  * answered. The card swaps its buttons for a small text box, which takes the
- * keyboard only when the person clicks into it and gives it back when they
- * send or skip. placeholder is shown in the box until something is typed and
- * may be NULL. A NULL question takes the follow-up away again.
+ * keyboard only when the person puts it there, by a click or with a screen
+ * reader, and gives it back when they send or skip. placeholder is shown in
+ * the box until something is typed and may be NULL. A NULL question takes
+ * the follow-up away again.
  *
  * The first answer is reported as soon as it is given, and what is typed
  * arrives as a second POLLBEAR_ANSWERED event with question_id "q2". */

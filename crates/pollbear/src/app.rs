@@ -21,6 +21,7 @@ pub struct App {
 }
 
 impl App {
+    /// The app called `id`, at `version`.
     pub fn new(id: impl Into<String>, version: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -35,10 +36,12 @@ impl App {
         self
     }
 
+    /// The id given to [`App::new`].
     pub fn id(&self) -> &str {
         &self.id
     }
 
+    /// The version given to [`App::new`].
     pub fn version(&self) -> &str {
         &self.version
     }

@@ -79,6 +79,8 @@
 //! # }
 //! ```
 
+#![warn(missing_docs)]
+
 mod app;
 mod clock;
 mod controller;
@@ -133,6 +135,7 @@ pub use survey::{
 };
 pub use words::Words;
 
+/// Why PollBear could not attach to a window.
 #[derive(Debug)]
 pub enum Error {
     /// PollBear has no panel for this operating system yet.

@@ -31,11 +31,20 @@ pub(crate) struct Endpoint {
 pub enum DeliveryError {
     /// The server answered with a status that will not change on a retry
     /// (a bad key, a missing table, a row it refuses). The answer was dropped.
-    Rejected { status: u16 },
+    Rejected {
+        /// The HTTP status the server answered with.
+        status: u16,
+    },
     /// No answer from the server. The answer is kept and will be retried.
-    Unreachable { reason: String },
+    Unreachable {
+        /// What went wrong, as the system's networking put it.
+        reason: String,
+    },
     /// The queue on disk could not be read or written.
-    Storage { reason: String },
+    Storage {
+        /// What went wrong.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for DeliveryError {

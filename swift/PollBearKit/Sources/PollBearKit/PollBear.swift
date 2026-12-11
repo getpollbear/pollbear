@@ -5,8 +5,9 @@ import PollBearFFI
 /// A survey card attached to one window.
 ///
 /// The card is a small native panel pinned to the bottom-right corner of the
-/// window. It takes the keyboard only if the person clicks into the text
-/// box of a follow-up, and gives it back when they send or skip.
+/// window. It takes the keyboard only when the person puts it in the text
+/// box of a follow-up, by a click or with VoiceOver, and gives it back when
+/// they send or skip.
 ///
 /// ```swift
 /// let bear = PollBear(window: window)             // on the main thread
