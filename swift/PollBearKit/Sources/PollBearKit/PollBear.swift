@@ -317,6 +317,31 @@ public final class PollBear: @unchecked Sendable {
         pollbear_set_gap(panel, Self.whole(gap))
     }
 
+    /// Put the card's own words (the Skip and Send of a follow-up, the
+    /// thank-you, and what VoiceOver calls the card and its close button) in
+    /// a language that comes built in, named the way the system names it:
+    /// `"de"`, `"pt-BR"`, `"zh-Hant"`.
+    ///
+    /// Returns false, and changes nothing, if that language does not come
+    /// built in. A card is in English until this is called: PollBear does
+    /// not go by the Mac's language, because the question is yours. To
+    /// follow the language your app is running in:
+    ///
+    ///     bear.setLanguage(Bundle.main.preferredLocalizations.first ?? "en")
+    @discardableResult
+    public func setLanguage(_ tag: String) -> Bool {
+        pollbear_set_language(panel, tag)
+    }
+
+    /// Replace any of the card's own words with words of yours. One that is
+    /// left out, or empty, stays as it is.
+    public func setWords(
+        survey: String? = nil, close: String? = nil, skip: String? = nil, send: String? = nil,
+        thanks: String? = nil
+    ) {
+        pollbear_set_words(panel, survey, close, skip, send, thanks)
+    }
+
     /// Show a card now. No rule or limit is consulted, and it works while
     /// quiet, but the card still counts towards the gap between cards.
     public func show(_ survey: Survey) {

@@ -234,6 +234,42 @@ final class PollBearKitTests: XCTestCase {
         XCTAssertTrue(bear.isVisible)
     }
 
+    /// What VoiceOver calls each button on the card, in reading order.
+    private func buttonNames() throws -> [String] {
+        let things = try XCTUnwrap(card().contentView?.accessibilityChildren(), "the card says nothing of itself")
+        return things.compactMap { thing in
+            guard let element = thing as? NSAccessibilityElement, element.accessibilityRole() == .button else {
+                return nil
+            }
+            return element.accessibilityLabel()
+        }
+    }
+
+    func testTheCardsOwnWordsAreInTheLanguageItIsTold() throws {
+        let bear = try XCTUnwrap(PollBear(window: window))
+        // A language that does not come built in changes nothing.
+        XCTAssertFalse(bear.setLanguage("tlh"))
+        bear.show(exportSurvey())
+        spin()
+        XCTAssertEqual(try card().title, "Survey")
+        XCTAssertEqual(try buttonNames().last, "Close")
+
+        // A card that is up changes at once, and a region falls back on its
+        // language.
+        XCTAssertTrue(bear.setLanguage("de-AT"))
+        spin()
+        XCTAssertEqual(try card().title, "Umfrage")
+        XCTAssertEqual(try buttonNames(), ["Bad", "Fine", "Good", "Schlie\u{df}en"])
+
+        try click(x: answer(0, of: 3), y: 27)
+        XCTAssertEqual(try buttonNames(), ["\u{dc}berspringen", "Senden", "Schlie\u{df}en"])
+
+        // Words of the app's own replace only the ones that are given.
+        bear.setWords(skip: "Sp\u{e4}ter", thanks: "")
+        spin()
+        XCTAssertEqual(try buttonNames(), ["Sp\u{e4}ter", "Senden", "Schlie\u{df}en"])
+    }
+
     func testClickingAnAnswerReportsWhichOne() throws {
         let bear = try XCTUnwrap(PollBear(window: window))
         var events: [PollBear.Event] = []

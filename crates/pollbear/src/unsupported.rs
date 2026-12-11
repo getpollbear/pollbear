@@ -81,6 +81,10 @@ impl Surface for Panel {
         0.0
     }
 
+    fn text_width(&self, _text: &str, _font: FontRole) -> f64 {
+        0.0
+    }
+
     fn present(&self, _width: f64, _height: f64) {}
 
     fn dismiss(&self) {}

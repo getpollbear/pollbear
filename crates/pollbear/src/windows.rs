@@ -323,6 +323,33 @@ impl Surface for Panel {
         }
     }
 
+    fn text_width(&self, text: &str, font: FontRole) -> f64 {
+        let inner = &self.0;
+        let scale = inner.scale();
+        let hwnd = inner.hwnd.get();
+        // SAFETY: GDI calls on a DC we get and release here.
+        unsafe {
+            let dc = GetDC(hwnd);
+            let font = make_font(font, scale);
+            let previous = SelectObject(dc, font);
+            let mut rect: RECT = zeroed();
+            let text = wide(text);
+            // Measured the way `text_line` draws: on one line. The
+            // rectangle comes back as wide as the text is.
+            DrawTextW(
+                dc,
+                text.as_ptr(),
+                -1,
+                &mut rect,
+                DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            SelectObject(dc, previous);
+            DeleteObject(font);
+            ReleaseDC(hwnd, dc);
+            f64::from(rect.right) / scale
+        }
+    }
+
     fn present(&self, width: f64, height: f64) {
         let inner = &self.0;
         let hwnd = inner.hwnd.get();

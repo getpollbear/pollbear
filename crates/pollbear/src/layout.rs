@@ -5,6 +5,7 @@
 
 use crate::paint::FontRole;
 use crate::survey::{FollowUp, Question, QuestionKind};
+use crate::words::Words;
 
 /// Card width.
 pub(crate) const WIDTH: f64 = 300.0;
@@ -45,11 +46,18 @@ const END_LABELS_GAP: f64 = 5.0;
 const TEXT_BOX_H: f64 = 30.0;
 const ACTION_H: f64 = 26.0;
 const ACTION_GAP: f64 = 8.0;
+/// The least Send and Skip are wide: what their English words need. A longer
+/// word widens its button.
 const SEND_W: f64 = 58.0;
 const SKIP_W: f64 = 52.0;
+/// Space kept clear on each side of the word on Send and on Skip.
+const ACTION_PAD: f64 = 12.0;
 
 /// Measures text: the height of `text` in `font` once wrapped to a width.
 pub(crate) type Measure<'a> = &'a dyn Fn(&str, FontRole, f64) -> f64;
+
+/// Measures text: the width of `text` in `font` on one line.
+pub(crate) type MeasureWidth<'a> = &'a dyn Fn(&str, FontRole) -> f64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Rect {
@@ -274,14 +282,28 @@ pub(crate) fn question(question: &Question, measure: Measure<'_>) -> Layout {
 }
 
 /// Lay out a follow-up: its question, a text box, and Skip and Send.
-pub(crate) fn follow_up(follow_up: &FollowUp, measure: Measure<'_>) -> Layout {
+pub(crate) fn follow_up(
+    follow_up: &FollowUp,
+    words: &Words,
+    measure: Measure<'_>,
+    width: MeasureWidth<'_>,
+) -> Layout {
     let inner = WIDTH - 2.0 * PAD_X;
     let (question_rect, close, row_y) = header(&follow_up.text, measure);
     let actions_y = row_y + TEXT_BOX_H + ACTION_GAP;
+    // Each button is as wide as its word needs and no narrower than its
+    // English one, so an English card looks as it always has. Neither takes
+    // more than half the row, so that both always fit.
+    let most = (inner - GAP) / 2.0;
+    let fitted = |word: &str, least: f64| {
+        (width(word, FontRole::Label).ceil() + 2.0 * ACTION_PAD).clamp(least, most)
+    };
+    let send_w = fitted(&words.send, SEND_W);
+    let skip_w = fitted(&words.skip, SKIP_W);
     let send = Rect {
-        x: WIDTH - PAD_X - SEND_W,
+        x: WIDTH - PAD_X - send_w,
         y: actions_y,
-        w: SEND_W,
+        w: send_w,
         h: ACTION_H,
     };
     Layout {
@@ -297,9 +319,9 @@ pub(crate) fn follow_up(follow_up: &FollowUp, measure: Measure<'_>) -> Layout {
             h: TEXT_BOX_H,
         },
         skip: Rect {
-            x: send.x - GAP - SKIP_W,
+            x: send.x - GAP - skip_w,
             y: actions_y,
-            w: SKIP_W,
+            w: skip_w,
             h: ACTION_H,
         },
         send,
@@ -338,8 +360,23 @@ mod tests {
         16.0 * lines.max(1.0)
     }
 
+    /// Text is seven units a character wide.
+    fn seven_a_letter(text: &str, _font: FontRole) -> f64 {
+        text.chars().count() as f64 * 7.0
+    }
+
     fn card() -> Question {
         Question::choice("How was that export?", ["Bad", "Fine", "Good"])
+    }
+
+    /// A follow-up laid out with the card's words being `words`.
+    fn follow_up_in(words: &Words) -> Layout {
+        follow_up(
+            &FollowUp::text("What went wrong?"),
+            words,
+            &flat,
+            &seven_a_letter,
+        )
     }
 
     fn laid_out(question: &Question) -> Layout {
@@ -490,7 +527,7 @@ mod tests {
 
     #[test]
     fn a_follow_up_has_a_box_and_two_buttons() {
-        let layout = follow_up(&FollowUp::text("What went wrong?"), &flat);
+        let layout = follow_up_in(&Words::english());
         assert_eq!(layout.phase, Phase::FollowUp);
         assert!(layout.options.is_empty());
         assert_eq!(layout.text_box.w, WIDTH - 2.0 * PAD_X);
@@ -511,6 +548,56 @@ mod tests {
         let (x, y) = layout.text_box.center();
         assert_eq!(layout.hit_test(x, y), None);
         assert_eq!(layout.rect_of(Hit::Option(0)), None);
+    }
+
+    #[test]
+    fn the_english_buttons_are_as_wide_as_they_always_were() {
+        let layout = follow_up_in(&Words::english());
+        assert_eq!(layout.send.w, SEND_W);
+        assert_eq!(layout.skip.w, SKIP_W);
+    }
+
+    #[test]
+    fn a_longer_word_widens_its_button() {
+        let german = Words::for_language("de").expect("German is built in");
+        let layout = follow_up_in(&german);
+        // Each word has room on both sides.
+        assert_eq!(layout.skip.w, 12.0 * 7.0 + 2.0 * ACTION_PAD);
+        assert_eq!(layout.send.w, 6.0 * 7.0 + 2.0 * ACTION_PAD);
+        // Send is still at the right edge with Skip beside it, and both are
+        // on the card.
+        assert!((layout.send.x + layout.send.w - (WIDTH - PAD_X)).abs() < 1e-9);
+        assert!((layout.send.x - (layout.skip.x + layout.skip.w) - GAP).abs() < 1e-9);
+        assert!(layout.skip.x >= PAD_X);
+        // A wider button does not make the card any taller.
+        assert_eq!(layout.height, follow_up_in(&Words::english()).height);
+        let (x, y) = layout.skip.center();
+        assert_eq!(layout.hit_test(x, y), Some(Hit::Skip));
+    }
+
+    #[test]
+    fn two_very_long_words_still_share_the_row() {
+        let wordy = Words::english()
+            .skip("Ask me about this some other time")
+            .send("Send this to the people who made it");
+        let layout = follow_up_in(&wordy);
+        assert!((layout.skip.x - PAD_X).abs() < 1e-9);
+        assert!((layout.send.x + layout.send.w - (WIDTH - PAD_X)).abs() < 1e-9);
+        assert!(layout.skip.x + layout.skip.w <= layout.send.x);
+        assert_eq!(layout.skip.w, layout.send.w);
+    }
+
+    #[test]
+    fn every_built_in_language_fits_its_buttons_on_the_card() {
+        for tag in Words::languages() {
+            let words = Words::for_language(tag).expect("listed, so built in");
+            let layout = follow_up_in(&words);
+            let most = (WIDTH - 2.0 * PAD_X - GAP) / 2.0;
+            // Narrower than the most a button may be: the word was not cut.
+            assert!(layout.skip.w < most, "{tag}: Skip needs {}", layout.skip.w);
+            assert!(layout.send.w < most, "{tag}: Send needs {}", layout.send.w);
+            assert!(layout.skip.x >= PAD_X, "{tag}: Skip starts off the card");
+        }
     }
 
     #[test]

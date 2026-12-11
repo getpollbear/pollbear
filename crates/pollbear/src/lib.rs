@@ -2,8 +2,8 @@
 //!
 //! A small card, drawn in its own native panel, sits pinned to the
 //! bottom-right corner of a host window. It does not use the host's UI
-//! toolkit, and it takes the keyboard only if the person clicks into the
-//! text box of a follow-up.
+//! toolkit, and it takes the keyboard only when the person puts it in the
+//! text box of a follow-up, by a click or with a screen reader.
 //!
 //! ```no_run
 //! # fn demo(window: &impl raw_window_handle::HasWindowHandle) -> Result<(), pollbear::Error> {
@@ -45,6 +45,13 @@
 //! The first answer is reported as soon as it is clicked. What is typed
 //! into the follow-up arrives as a second [`Event::Answered`], whose
 //! [`AnswerValue`] is `Text`.
+//!
+//! # In another language
+//!
+//! The question is yours, in whatever language you write it. The card's own
+//! few words (Skip, Send, the thank-you) are in English until you say
+//! otherwise, with [`PollBear::set_language`] for a language that comes
+//! built in or [`PollBear::set_words`] for [`Words`] of your own.
 //!
 //! # Letting PollBear pick the moment
 //!
@@ -95,6 +102,7 @@ mod survey;
 #[cfg(test)]
 mod testing;
 mod theme;
+mod words;
 
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
@@ -123,6 +131,7 @@ pub use rules::{Limits, Rule, days};
 pub use survey::{
     After, Answer, AnswerValue, Event, FollowUp, Question, QuestionKind, Sink, Source, Survey,
 };
+pub use words::Words;
 
 #[derive(Debug)]
 pub enum Error {
@@ -325,6 +334,54 @@ impl PollBear {
     /// is at most one card a week.
     pub fn set_limits(&self, limits: Limits) {
         self.on_ui(move |controller| controller.set_limits(limits));
+    }
+
+    /// Put the card's own words (the Skip and Send of a follow-up, the
+    /// thank-you, and what a screen reader calls the card and its close
+    /// button) in a language that comes built in. `tag` names it the way
+    /// operating systems do: `"de"`, `"pt-BR"`, `"zh-Hant"`.
+    ///
+    /// Returns false, and changes nothing, if that language does not come
+    /// built in; see [`Words::languages`] for the ones that do.
+    ///
+    /// A card is in English until this is called. PollBear does not go by
+    /// the computer's language: the question is yours, and only you know
+    /// what language you wrote it in.
+    ///
+    /// ```no_run
+    /// # fn demo(bear: &pollbear::PollBear) {
+    /// use pollbear::Survey;
+    ///
+    /// bear.set_language("de");
+    /// bear.show(Survey::choice(
+    ///     "export-quality",
+    ///     "Wie war der Export?",
+    ///     ["Schlecht", "Okay", "Gut"],
+    /// ));
+    /// # }
+    /// ```
+    pub fn set_language(&self, tag: &str) -> bool {
+        match Words::for_language(tag) {
+            Some(words) => {
+                self.set_words(words);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Replace the card's own words: with a built-in language's, with your
+    /// own, or with a mix. A card that is up changes at once.
+    ///
+    /// ```no_run
+    /// # fn demo(bear: &pollbear::PollBear) {
+    /// use pollbear::Words;
+    ///
+    /// bear.set_words(Words::english().skip("Not now").thanks("Thank you!"));
+    /// # }
+    /// ```
+    pub fn set_words(&self, words: Words) {
+        self.on_ui(move |controller| controller.set_words(words));
     }
 
     /// Remember across runs what has happened and what has been asked, in

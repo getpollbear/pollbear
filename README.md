@@ -20,7 +20,7 @@
 | Tauri | passes | passes |
 | SwiftUI, through the C interface | passes | not applicable |
 
-"Passes" means the scripted checks (see below): 65 of them on Windows and 69
+"Passes" means the scripted checks (see below): 71 of them on Windows and 75
 on macOS. They show a card, look for its rounded edge and shadow, resize and
 move the host, click an answer, show a card from another thread, and make one
 listener panic on purpose. Then they leave the asking to rules: a card that
@@ -29,10 +29,12 @@ cards. They pick a score, pick from a stacked list, and type an answer into a
 follow-up. They read the card the way a screen reader does and press an answer
 through it. On macOS they also ask, as a screen reader does, for the keyboard
 to go into the follow-up's text box, and type there. The Windows card is asked
-the same from outside the app, by `tools/screen-reader-probe`. Last, they take
-the host through full size and minimise. After each step they confirm that the
-card is still pinned to the bottom-right corner and that the keyboard never
-left the host, except while the follow-up's text box was being typed into.
+the same from outside the app, by `tools/screen-reader-probe`. They put a card
+in German, where the Skip button has to grow for its word, and in Japanese,
+and read the card's own words back. Last, they take the host through full size
+and minimise. After each step they confirm that the card is still pinned to
+the bottom-right corner and that the keyboard never left the host, except
+while the follow-up's text box was being typed into.
 
 The macOS results are from a developer machine. The Windows results are from
 a hosted CI runner (one small screen at 100% scale), where the script clicks
@@ -145,21 +147,64 @@ The card is drawn, not built from buttons, so it says what it holds.
   screen reader's place.
 - **Answers can be pressed from the screen reader.** The card still never
   takes the keyboard by itself.
-- **macOS:** VoiceOver finds the card as a group in a window of its own. When
-  a screen reader asks for the keyboard to be in the follow-up's text box,
-  the card takes it, as it does for a click, so the answer can be typed.
-  Only while your app is the one in front: the same request made of an app
-  in the background takes nothing from the app the person is in.
+- **A follow-up can be typed.** When a screen reader asks for the keyboard to
+  be in the text box, the card takes it, as it does for a click.
+- **macOS:** VoiceOver finds the card as a group in a window of its own. The
+  card takes the keyboard for a screen reader only while your app is the one
+  in front: the same request made of an app in the background takes nothing
+  from the app the person is in.
 - **Windows:** Narrator, NVDA and JAWS find real buttons and text, which the
   card puts where it draws and which draw nothing themselves. If a screen
   reader moves the keyboard onto one, Return and Space press it, Tab and the
   arrow keys move on, and Escape hands the keyboard back to your window.
 
-Three limits. The words the card supplies itself ("Survey", "Close", "Skip",
-"Send", "Thanks") are English only. There is not yet a way to reach the card
-with the keyboard alone, without a screen reader. And all of this has been
-checked through the interfaces screen readers use, from inside and outside
-the app, not yet by listening with one.
+Two limits. There is not yet a way to reach the card with the keyboard alone,
+without a screen reader. And all of this has been checked through the
+interfaces screen readers use, from inside and outside the app, not yet by
+listening with one.
+
+## In another language
+
+The question, its answers and the follow-up are yours, in whatever language
+you write them. The card adds five words of its own: Skip and Send under a
+follow-up, the thank-you, and what a screen reader calls the card and its
+close button. Say which language those are in:
+
+```rust
+bear.set_language("de"); // false if German did not come built in
+
+bear.show(
+    Survey::choice("export-quality", "Wie war der Export?", ["Schlecht", "Okay", "Gut"])
+        .follow_up(FollowUp::text("Was ist schiefgelaufen?").after_choices([0])),
+);
+```
+
+- **English until you say otherwise.** The card does not go by the
+  computer's language. Only you know what language your question is in, and
+  a German Skip under an English question helps nobody.
+- **28 languages come built in:** Chinese in simplified characters `zh-Hans`
+  and in traditional ones `zh-Hant`, Czech `cs`, Danish `da`, Dutch `nl`,
+  English `en`, Finnish `fi`, French `fr`, German `de`, Greek `el`, Hindi
+  `hi`, Hungarian `hu`, Indonesian `id`, Italian `it`, Japanese `ja`, Korean
+  `ko`, Norwegian `nb`, Polish `pl`, Portuguese as written in Brazil `pt-BR`
+  and in Portugal `pt-PT`, Romanian `ro`, Russian `ru`, Spanish `es`, Swedish
+  `sv`, Thai `th`, Turkish `tr`, Ukrainian `uk` and Vietnamese `vi`.
+- **A tag is read loosely.** `de-AT`, `de_CH` and `DE` are all German.
+  `zh-TW` gets traditional characters, and `pt` alone is Brazil's.
+- **Words of your own** work too, for a language that is not built in or for
+  a different tone. Any you leave out stay as they are:
+
+  ```rust
+  bear.set_words(Words::english().skip("Not now").thanks("Thank you!"));
+  ```
+
+- **A longer word gets a wider button.** Skip and Send grow to fit, up to
+  half the row each.
+
+Two limits here. The built-in words are the ones each language's own apps
+use for these things, and have not yet been checked by native speakers. And
+languages written right to left, such as Arabic and Hebrew, are not built in:
+the card is not laid out the other way round yet.
 
 ## Letting it pick the moment
 
@@ -265,6 +310,7 @@ bear?.add(
 
 bear?.track("export-finished") // wherever it happens, from any thread
 bear?.setQuiet(true)           // while a card would be in the way
+bear?.setLanguage("de")        // the card's own words; English until told
 
 bear?.onEvent { event in
     if case .answered(let answer) = event {

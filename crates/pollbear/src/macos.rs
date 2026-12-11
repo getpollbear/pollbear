@@ -13,9 +13,10 @@
 //!
 //! The card is drawn, not built from controls, so a screen reader would find
 //! nothing in it. The view therefore says what it holds: it is a group
-//! called "Survey", and for each thing the controller lists (the question,
-//! each answer, the close button) it hands VoiceOver an element that can be
-//! read and, if it is a button, pressed.
+//! called "Survey" (or the word for it in the card's language), and for
+//! each thing the controller lists (the question, each answer, the close
+//! button) it hands VoiceOver an element that can be read and, if it is a
+//! button, pressed.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -53,11 +54,12 @@ use objc2_foundation::{
 use raw_window_handle::RawWindowHandle;
 
 use crate::Error;
-use crate::controller::{CARD_NAME, Controller, Item, ItemKind, Surface};
+use crate::controller::{Controller, Item, ItemKind, Surface};
 use crate::guard::guard;
 use crate::layout::{self, Hit, Rect};
 use crate::paint::{Align, FontRole, Painter};
 use crate::theme::Rgba;
+use crate::words::Words;
 
 #[cfg(feature = "selftest")]
 #[path = "macos_selftest.rs"]
@@ -74,6 +76,14 @@ struct Link {
 impl Link {
     fn controller(&self) -> Option<Rc<Controller>> {
         self.controller.borrow().upgrade()
+    }
+
+    /// What a screen reader calls the card, in the language the card is in.
+    fn card_name(&self) -> String {
+        match self.controller() {
+            Some(controller) => controller.card_name(),
+            None => Words::english().survey,
+        }
     }
 }
 
@@ -121,8 +131,9 @@ impl Panel {
         panel.setHasShadow(true);
         panel.setMovable(false);
         // Never drawn, since the panel has no title bar. It is what a screen
-        // reader calls the window.
-        panel.setTitle(&NSString::from_str(CARD_NAME));
+        // reader calls the window, and `content_changed` keeps it in the
+        // card's language.
+        panel.setTitle(&NSString::from_str(&Words::english().survey));
         panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
         panel.setCollectionBehavior(
             NSWindowCollectionBehavior::FullScreenAuxiliary
@@ -165,6 +176,12 @@ impl Surface for Panel {
     fn text_height(&self, text: &str, font: FontRole, max_width: f64) -> f64 {
         let attrs = text_attrs(font, Rgba(0.0, 0.0, 0.0, 1.0), Align::Left);
         text_size(text, max_width, &attrs).height
+    }
+
+    fn text_width(&self, text: &str, font: FontRole) -> f64 {
+        let attrs = text_attrs(font, Rgba(0.0, 0.0, 0.0, 1.0), Align::Left);
+        // Room enough that nothing wraps.
+        text_size(text, 10_000.0, &attrs).width
     }
 
     fn present(&self, width: f64, height: f64) {
@@ -283,6 +300,10 @@ impl Surface for Panel {
         let inner = &self.0;
         // The elements made for what was on the card are of no more use.
         inner.view.ivars().spoken.borrow_mut().take();
+        // The window is called what the card is called, in its language.
+        inner
+            .panel
+            .setTitle(&NSString::from_str(&inner.link.card_name()));
         if let Some(field) = inner.text_field.borrow().as_ref() {
             // The text box is AppKit's own, so it can be read and typed
             // into already. What it lacks is a name: the question it is for.
@@ -731,7 +752,9 @@ define_class!(
 
         #[unsafe(method_id(accessibilityLabel))]
         fn accessibility_label(&self) -> Option<Retained<NSString>> {
-            Some(NSString::from_str(CARD_NAME))
+            guard(None, || {
+                Some(NSString::from_str(&self.ivars().link.card_name()))
+            })
         }
 
         /// What is inside the card.

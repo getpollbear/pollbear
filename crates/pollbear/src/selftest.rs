@@ -23,9 +23,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::controller::Controller;
+use crate::controller::{Controller, Surface};
 use crate::json::quote;
-use crate::layout::Hit;
+use crate::layout::{self, Hit};
+use crate::paint::FontRole;
 use crate::rules::{Limits, Rule};
 use crate::survey::{AnswerValue, Event, FollowUp, Sink, Survey};
 use crate::{PollBear, Snapshot};
@@ -707,9 +708,110 @@ pub(crate) fn run(controller: Rc<Controller>, handle: PollBear, host: String) {
                     }
                 },
             },
-            // Back to showing by hand, for the window-state stages.
+            // The card's own words in another language. German has the
+            // longest Skip of those that come built in, so the button has
+            // to grow for it.
             Stage {
-                act: |t| t.controller.show(survey()),
+                act: |t| {
+                    let known = t.handle.set_language("de");
+                    t.note("german_built_in", known.to_string());
+                    t.controller.show(in_german());
+                },
+                settle_ms: 600,
+                check: |t, _| {
+                    let spoken = t.controller.surface().debug_spoken();
+                    t.check_with(
+                        "a card told it is in German names its close button in German",
+                        said(&spoken)
+                            == [
+                                ("text", "Wie war der Export?"),
+                                ("button", "Schlecht"),
+                                ("button", "Okay"),
+                                ("button", "Gut"),
+                                ("button", "Schließen"),
+                            ],
+                        format!("spoken={spoken:?}"),
+                    );
+                },
+            },
+            Stage {
+                act: |t| t.click(Hit::Option(0)),
+                settle_ms: 700,
+                check: |t, s| {
+                    let spoken = t.controller.surface().debug_spoken();
+                    t.check_with(
+                        "its follow-up's buttons are in German",
+                        said(&spoken)
+                            == [
+                                ("text", "Was ist schiefgelaufen?"),
+                                ("edit", "Was ist schiefgelaufen?"),
+                                ("button", "Überspringen"),
+                                ("button", "Senden"),
+                                ("button", "Schließen"),
+                            ],
+                        format!("spoken={spoken:?}"),
+                    );
+                    let (fit, found) = t.buttons_fit("Überspringen", "Senden");
+                    t.check_with("the buttons are wide enough for their words", fit, found);
+                    t.check(
+                        "the card is still in its corner with wider buttons",
+                        s.panel_visible && s.pinned,
+                        s,
+                    );
+                    t.render("follow-up-de");
+                },
+            },
+            Stage {
+                // A click in the middle of the wider Skip.
+                act: |t| t.click(Hit::Skip),
+                settle_ms: 600,
+                check: |t, _| {
+                    let spoken = t.controller.surface().debug_spoken();
+                    t.check_with(
+                        "the thank-you is in German",
+                        said(&spoken) == [("text", "Danke")],
+                        format!("spoken={spoken:?}"),
+                    );
+                    t.render("thanks-de");
+                },
+            },
+            // And in a script that is not Latin.
+            Stage {
+                act: |t| {
+                    let known = t.handle.set_language("ja");
+                    t.note("japanese_built_in", known.to_string());
+                    t.controller.show(in_japanese());
+                },
+                settle_ms: 600,
+                check: |_, _| {},
+            },
+            Stage {
+                act: |t| t.click(Hit::Option(0)),
+                settle_ms: 700,
+                check: |t, _| {
+                    let spoken = t.controller.surface().debug_spoken();
+                    t.check_with(
+                        "a card told it is in Japanese says its own words in Japanese",
+                        said(&spoken)
+                            == [
+                                ("text", "何がうまくいきませんでしたか？"),
+                                ("edit", "何がうまくいきませんでしたか？"),
+                                ("button", "スキップ"),
+                                ("button", "送信"),
+                                ("button", "閉じる"),
+                            ],
+                        format!("spoken={spoken:?}"),
+                    );
+                    t.render("follow-up-ja");
+                },
+            },
+            // Back to English and to showing by hand, for the window-state
+            // stages.
+            Stage {
+                act: |t| {
+                    t.handle.set_language("en");
+                    t.controller.show(survey());
+                },
                 settle_ms: 700,
                 check: |t, s| t.check("card can be shown again", s.panel_visible, s),
             },
@@ -817,6 +919,34 @@ fn with_follow_up() -> Survey {
     )
 }
 
+/// The same question and follow-up as a German app would write them.
+fn in_german() -> Survey {
+    Survey::choice(
+        "selftest-de",
+        "Wie war der Export?",
+        ["Schlecht", "Okay", "Gut"],
+    )
+    .follow_up(
+        FollowUp::text("Was ist schiefgelaufen?")
+            .after_choices([0])
+            .placeholder("Ein paar Worte"),
+    )
+}
+
+/// And as a Japanese one would.
+fn in_japanese() -> Survey {
+    Survey::choice(
+        "selftest-ja",
+        "書き出しはいかがでしたか？",
+        ["悪い", "普通", "良い"],
+    )
+    .follow_up(
+        FollowUp::text("何がうまくいきませんでしたか？")
+            .after_choices([0])
+            .placeholder("ひとことで"),
+    )
+}
+
 /// A survey that is asked by `rule`.
 fn asked_by(id: &str, rule: Rule) -> Survey {
     Survey::choice(id, "Asked by a rule. Was that right?", ["No", "Yes"]).when(rule)
@@ -871,6 +1001,42 @@ impl Test {
         if let Some(how) = self.controller.surface().debug_click_at(x, y) {
             self.note("click", how);
         }
+    }
+
+    /// Whether the follow-up's Skip and Send are wide enough for the words
+    /// `skip` and `send`, sit beside each other and are on the card, with
+    /// what was found. The words are measured as the panel measures them.
+    fn buttons_fit(&self, skip: &str, send: &str) -> (bool, String) {
+        let surface = self.controller.surface();
+        let (Some(skip_at), Some(send_at)) = (
+            self.controller.rect_of(Hit::Skip),
+            self.controller.rect_of(Hit::Send),
+        ) else {
+            return (false, "Skip and Send are not on the card".to_owned());
+        };
+        let skip_needs = Surface::text_width(surface, skip, FontRole::Label);
+        let send_needs = Surface::text_width(surface, send, FontRole::Label);
+        // A word of this length in this font is some tens of units wide. A
+        // measure far outside that is counting in the wrong units.
+        let believable = |needs: f64, letters: usize| {
+            let letters = letters as f64;
+            needs > 3.0 * letters && needs < 10.0 * letters
+        };
+        let fit = believable(skip_needs, skip.chars().count())
+            && believable(send_needs, send.chars().count())
+            && skip_at.w >= skip_needs + 8.0
+            && send_at.w >= send_needs + 8.0
+            && skip_at.x >= 0.0
+            && skip_at.x + skip_at.w <= send_at.x
+            && send_at.x + send_at.w <= layout::WIDTH;
+        (
+            fit,
+            format!(
+                "skip is {:.1} wide at {:.1} and its word needs {skip_needs:.1}; \
+                 send is {:.1} wide at {:.1} and its word needs {send_needs:.1}",
+                skip_at.w, skip_at.x, send_at.w, send_at.x
+            ),
+        )
     }
 
     fn note(&self, key: &'static str, value: String) {

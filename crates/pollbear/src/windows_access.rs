@@ -41,9 +41,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{Inner, panel_for, wide};
-use crate::controller::{CARD_NAME, ItemKind};
+use crate::controller::ItemKind;
 use crate::guard::guard;
 use crate::layout::Hit;
+use crate::words::Words;
 
 // From winuser.h, filed in the bindings under a feature that is not worth
 // enabling for one number: a static that takes "&" as it is written.
@@ -67,16 +68,22 @@ impl Inner {
         if hwnd.is_null() {
             return;
         }
-        let items = self
-            .controller()
+        let controller = self.controller();
+        let items = controller
+            .as_ref()
             .map(|controller| controller.items())
             .unwrap_or_default();
 
         // The card's own name is the first thing a screen reader says of
-        // it, and what it says when the card announces itself.
+        // it, and what it says when the card announces itself. It is in the
+        // language the card is in.
+        let card_name = match &controller {
+            Some(controller) => controller.card_name(),
+            None => Words::english().survey,
+        };
         let name = match items.first() {
-            Some(first) if first.kind == ItemKind::Text => format!("{CARD_NAME}: {}", first.label),
-            _ => CARD_NAME.to_owned(),
+            Some(first) if first.kind == ItemKind::Text => format!("{card_name}: {}", first.label),
+            _ => card_name,
         };
         let scale = self.scale();
         let px = |v: f64| (v * scale).round() as i32;

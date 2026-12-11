@@ -21,6 +21,7 @@ use crate::platform::Panel;
 use crate::rules::{Limits, Moment, Rule, Skip};
 use crate::survey::{Answer, AnswerValue, Event, FollowUp, Sink, Survey};
 use crate::theme::Theme;
+use crate::words::Words;
 
 /// How long the thank-you stays up before the card removes itself.
 const THANKS_MS: u64 = 1200;
@@ -49,6 +50,8 @@ pub(crate) type Decision = Result<(), Skip>;
 pub(crate) trait Surface {
     /// Height of `text` wrapped to `max_width`, in layout units.
     fn text_height(&self, text: &str, font: FontRole, max_width: f64) -> f64;
+    /// Width of `text` on one line, in layout units.
+    fn text_width(&self, text: &str, font: FontRole) -> f64;
     /// Size the card, pin it to the host's corner and put it on screen
     /// without taking focus. Called again whenever the size changes.
     fn present(&self, width: f64, height: f64);
@@ -81,10 +84,6 @@ pub(crate) trait Surface {
     fn announce(&self, _text: &str) {}
 }
 
-/// What the card as a whole is called by a screen reader.
-#[cfg_attr(not(any(target_os = "macos", windows, test)), allow(dead_code))]
-pub(crate) const CARD_NAME: &str = "Survey";
-
 /// One thing on the card, as it is told to someone who cannot see it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Item {
@@ -105,6 +104,8 @@ pub(crate) enum ItemKind {
 
 struct State {
     survey: Option<Survey>,
+    /// The card's own words, in the language the app says it is in.
+    words: Words,
     layout: Layout,
     hover: Option<Hit>,
     pressed: Option<Hit>,
@@ -157,6 +158,7 @@ impl<S: Surface + 'static> Controller<S> {
             surface,
             state: RefCell::new(State {
                 survey: None,
+                words: Words::english(),
                 layout: Layout::default(),
                 hover: None,
                 pressed: None,
@@ -248,6 +250,25 @@ impl<S: Surface + 'static> Controller<S> {
 
     pub(crate) fn set_limits(&self, limits: Limits) {
         self.state.borrow_mut().limits = limits;
+    }
+
+    /// Change the card's own words. A card that is up is put up again in
+    /// them, where it is and as far along as it is.
+    pub(crate) fn set_words(&self, words: Words) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.words == words {
+                return;
+            }
+            state.words = words;
+        }
+        self.relayout();
+    }
+
+    /// What a screen reader calls the card as a whole.
+    #[cfg_attr(not(any(target_os = "macos", windows, test)), allow(dead_code))]
+    pub(crate) fn card_name(&self) -> String {
+        self.state.borrow().words.survey.clone()
     }
 
     // --- When to ask ----------------------------------------------------
@@ -404,6 +425,7 @@ impl<S: Surface + 'static> Controller<S> {
         let scene = Scene {
             content,
             layout: &state.layout,
+            words: &state.words,
             // A button the keyboard is on is shown the way one under the
             // pointer is.
             hover: state.hover.or(state.focus),
@@ -428,6 +450,7 @@ impl<S: Surface + 'static> Controller<S> {
             return Vec::new();
         };
         let layout = &state.layout;
+        let words = &state.words;
         let text = |label: &str, rect| Item {
             kind: ItemKind::Text,
             label: label.to_owned(),
@@ -445,16 +468,16 @@ impl<S: Surface + 'static> Controller<S> {
                 for (index, (label, rect)) in labels.iter().zip(&layout.options).enumerate() {
                     items.push(button(label, *rect, Hit::Option(index)));
                 }
-                items.push(button("Close", layout.close, Hit::Close));
+                items.push(button(&words.close, layout.close, Hit::Close));
                 items
             }
             (Phase::FollowUp, Some(follow_up)) => vec![
                 text(&follow_up.text, layout.question),
-                button("Skip", layout.skip, Hit::Skip),
-                button("Send", layout.send, Hit::Send),
-                button("Close", layout.close, Hit::Close),
+                button(&words.skip, layout.skip, Hit::Skip),
+                button(&words.send, layout.send, Hit::Send),
+                button(&words.close, layout.close, Hit::Close),
             ],
-            _ => vec![text("Thanks", layout.thanks)],
+            _ => vec![text(&words.thanks, layout.thanks)],
         }
     }
 
@@ -524,10 +547,9 @@ impl<S: Surface + 'static> Controller<S> {
         self.skip_follow_up();
     }
 
-    /// Text metrics changed (a different screen scale, for instance): lay
-    /// the card out again and put it back. Only Windows needs this today;
-    /// AppKit measures in points, which do not change with the screen.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    /// What the card's text measures changed: its words, or the screen's
+    /// scale (on Windows; AppKit measures in points, which do not change
+    /// with the screen). Lay the card out again and put it back.
     pub(crate) fn relayout(&self) {
         let layout = {
             let state = self.state.borrow();
@@ -673,7 +695,7 @@ impl<S: Surface + 'static> Controller<S> {
         self.surface.hide_text_box();
         let layout = self.lay_out(&survey, Phase::Question);
         let survey_id = survey.id.clone();
-        let asking = format!("{CARD_NAME}: {}", survey.question.text);
+        let asking = format!("{}: {}", self.card_name(), survey.question.text);
         {
             let mut state = self.state.borrow_mut();
             state.survey = Some(survey);
@@ -710,9 +732,13 @@ impl<S: Surface + 'static> Controller<S> {
         let measure = |text: &str, font: FontRole, max_width: f64| {
             self.surface.text_height(text, font, max_width)
         };
+        let width = |text: &str, font: FontRole| self.surface.text_width(text, font);
         match (phase, &survey.follow_up) {
             (Phase::Question, _) => layout::question(&survey.question, &measure),
-            (Phase::FollowUp, Some(follow_up)) => layout::follow_up(follow_up, &measure),
+            (Phase::FollowUp, Some(follow_up)) => {
+                let words = self.state.borrow().words.clone();
+                layout::follow_up(follow_up, &words, &measure, &width)
+            }
             _ => layout::thanks(),
         }
     }
@@ -986,6 +1012,9 @@ mod tests {
     impl Surface for FakeSurface {
         fn text_height(&self, _text: &str, _font: FontRole, _max_width: f64) -> f64 {
             16.0
+        }
+        fn text_width(&self, text: &str, _font: FontRole) -> f64 {
+            text.chars().count() as f64 * 7.0
         }
         fn present(&self, width: f64, height: f64) {
             self.presented.borrow_mut().push((width, height));
@@ -2504,5 +2533,120 @@ mod tests {
         // Hiding a card that is not up changes nothing.
         f.controller.hide();
         assert_eq!(surface.content_changes.get(), 4);
+    }
+
+    // --- The card's own words ---------------------------------------------
+
+    fn german() -> Words {
+        Words::for_language("de").expect("German is built in")
+    }
+
+    /// The same survey as `with_follow_up`, written in German.
+    fn german_follow_up() -> Survey {
+        Survey::choice("export", "Wie war der Export?", ["Schlecht", "Okay", "Gut"])
+            .follow_up(FollowUp::text("Was ist schiefgelaufen?").after_choices([0]))
+    }
+
+    #[test]
+    fn a_card_says_its_own_words_in_the_language_it_is_in() {
+        let f = fixture();
+        f.controller.set_words(german());
+        // Words alone put no card up.
+        assert!(!f.visible());
+        assert!(f.controller.surface().presented.borrow().is_empty());
+        assert_eq!(f.controller.card_name(), "Umfrage");
+
+        f.controller.show(german_follow_up());
+        assert_eq!(
+            *f.controller.surface().announced.borrow(),
+            ["Umfrage: Wie war der Export?"]
+        );
+        assert_eq!(
+            spoken(&f).last(),
+            Some(&said(ItemKind::Button(Hit::Close), "Schließen"))
+        );
+
+        click(&f.controller, Hit::Option(0));
+        assert_eq!(
+            spoken(&f),
+            [
+                said(ItemKind::Text, "Was ist schiefgelaufen?"),
+                said(ItemKind::Button(Hit::Skip), "Überspringen"),
+                said(ItemKind::Button(Hit::Send), "Senden"),
+                said(ItemKind::Button(Hit::Close), "Schließen"),
+            ]
+        );
+
+        click(&f.controller, Hit::Skip);
+        assert_eq!(spoken(&f), [said(ItemKind::Text, "Danke")]);
+    }
+
+    #[test]
+    fn a_longer_word_gets_a_wider_button_on_the_card() {
+        let f = fixture();
+        f.controller.show(with_follow_up());
+        click(&f.controller, Hit::Option(0));
+        let english = f.controller.rect_of(Hit::Skip).expect("Skip is up");
+
+        f.controller.set_words(german());
+        let german = f.controller.rect_of(Hit::Skip).expect("Skip is still up");
+        assert!(german.w > english.w);
+        // The fake surface makes every letter seven wide.
+        assert!(german.w >= 12.0 * 7.0);
+        // It grew to the left: Send keeps the right edge.
+        let send = f.controller.rect_of(Hit::Send).expect("Send is up");
+        assert!(german.x + german.w <= send.x);
+        // And a click still lands on it.
+        click(&f.controller, Hit::Skip);
+        assert_eq!(spoken(&f), [said(ItemKind::Text, "Danke")]);
+    }
+
+    #[test]
+    fn changing_the_words_puts_a_card_that_is_up_up_again() {
+        let f = fixture();
+        let surface = f.controller.surface();
+        f.controller.show(with_follow_up());
+        click(&f.controller, Hit::Option(0));
+        surface.type_text("the audio drifted");
+        let (presented, changes) = (
+            surface.presented.borrow().len(),
+            surface.content_changes.get(),
+        );
+
+        f.controller.set_words(german());
+        assert_eq!(surface.presented.borrow().len(), presented + 1);
+        assert_eq!(surface.content_changes.get(), changes + 1);
+        assert!(spoken(&f).contains(&said(ItemKind::Button(Hit::Send), "Senden")));
+        // The follow-up is still up, with what was typed still in its box,
+        // and nothing was said or reported for the change.
+        assert!(surface.has_text_box());
+        assert_eq!(surface.announced.borrow().len(), 2);
+        click(&f.controller, Hit::Send);
+        assert_eq!(
+            answered_text(&f),
+            [("q2".to_owned(), "the audio drifted".to_owned())]
+        );
+
+        // The same words again change nothing.
+        f.controller.show(survey());
+        let presented = surface.presented.borrow().len();
+        f.controller.set_words(german());
+        assert_eq!(surface.presented.borrow().len(), presented);
+    }
+
+    #[test]
+    fn words_of_the_apps_own_are_used_as_given() {
+        let f = fixture();
+        f.controller
+            .set_words(Words::english().thanks("Cheers").close("Go away"));
+        f.controller.show(survey());
+        assert_eq!(
+            spoken(&f).last(),
+            Some(&said(ItemKind::Button(Hit::Close), "Go away"))
+        );
+        click(&f.controller, Hit::Option(1));
+        assert_eq!(spoken(&f), [said(ItemKind::Text, "Cheers")]);
+        // The ones that were not replaced are still English.
+        assert_eq!(f.controller.card_name(), "Survey");
     }
 }

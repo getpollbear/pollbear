@@ -7,6 +7,7 @@
 use crate::layout::{self, Hit, Layout, Rect};
 use crate::survey::{FollowUp, Question, QuestionKind};
 use crate::theme::{Rgba, Theme};
+use crate::words::Words;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FontRole {
@@ -68,6 +69,8 @@ pub(crate) enum Content<'a> {
 pub(crate) struct Scene<'a> {
     pub content: Content<'a>,
     pub layout: &'a Layout,
+    /// The card's own words, in the language it is in.
+    pub words: &'a Words,
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
     /// The text box has the keyboard.
@@ -85,7 +88,7 @@ pub(crate) fn paint(scene: &Scene<'_>, theme: &Theme, painter: &mut dyn Painter)
     );
     match scene.content {
         Content::Nothing => {}
-        Content::Thanks => paint_thanks(layout.thanks, theme, painter),
+        Content::Thanks => paint_thanks(layout.thanks, &scene.words.thanks, theme, painter),
         Content::Question(question) => {
             paint_header(&question.text, scene, theme, painter);
             paint_answers(question, scene, theme, painter);
@@ -215,7 +218,7 @@ fn paint_text_box(scene: &Scene<'_>, theme: &Theme, painter: &mut dyn Painter) {
         painter.fill_round_rect(layout.skip, layout::BUTTON_RADIUS, fill);
     }
     painter.text_line(
-        "Skip",
+        &scene.words.skip,
         layout.skip,
         FontRole::Label,
         theme.muted,
@@ -225,7 +228,7 @@ fn paint_text_box(scene: &Scene<'_>, theme: &Theme, painter: &mut dyn Painter) {
         painter.fill_round_rect(layout.send, layout::BUTTON_RADIUS, fill);
     }
     painter.text_line(
-        "Send",
+        &scene.words.send,
         layout.send,
         FontRole::Label,
         theme.text,
@@ -233,7 +236,7 @@ fn paint_text_box(scene: &Scene<'_>, theme: &Theme, painter: &mut dyn Painter) {
     );
 }
 
-fn paint_thanks(rect: Rect, theme: &Theme, painter: &mut dyn Painter) {
+fn paint_thanks(rect: Rect, thanks: &str, theme: &Theme, painter: &mut dyn Painter) {
     let mid = rect.y + rect.h / 2.0;
     painter.polyline(
         &[
@@ -250,7 +253,7 @@ fn paint_thanks(rect: Rect, theme: &Theme, painter: &mut dyn Painter) {
         w: rect.w - 23.0,
         h: rect.h,
     };
-    painter.text_line("Thanks", text, FontRole::Question, theme.text, Align::Left);
+    painter.text_line(thanks, text, FontRole::Question, theme.text, Align::Left);
 }
 
 #[cfg(test)]
@@ -316,11 +319,24 @@ mod tests {
         pressed: Option<Hit>,
         typing: bool,
     ) -> Recorder {
+        draw_in(&Words::english(), content, layout, hover, pressed, typing)
+    }
+
+    /// The same, with the card's own words being `words`.
+    fn draw_in(
+        words: &Words,
+        content: Content<'_>,
+        layout: &Layout,
+        hover: Option<Hit>,
+        pressed: Option<Hit>,
+        typing: bool,
+    ) -> Recorder {
         let mut recorder = Recorder::default();
         paint(
             &Scene {
                 content,
                 layout,
+                words,
                 hover,
                 pressed,
                 typing,
@@ -329,6 +345,14 @@ mod tests {
             &mut recorder,
         );
         recorder
+    }
+
+    /// A follow-up's layout, with every line 16 high and seven units a
+    /// character wide.
+    fn follow_up_layout(follow_up: &FollowUp, words: &Words) -> Layout {
+        layout::follow_up(follow_up, words, &|_, _, _| 16.0, &|text, _| {
+            text.chars().count() as f64 * 7.0
+        })
     }
 
     #[test]
@@ -390,6 +414,7 @@ mod tests {
             &Scene {
                 content: Content::Nothing,
                 layout: &layout,
+                words: &Words::english(),
                 hover: None,
                 pressed: None,
                 typing: false,
@@ -430,7 +455,7 @@ mod tests {
     #[test]
     fn a_follow_up_draws_its_question_a_box_and_two_buttons() {
         let follow_up = FollowUp::text("What went wrong?");
-        let layout = layout::follow_up(&follow_up, &|_, _, _| 16.0);
+        let layout = follow_up_layout(&follow_up, &Words::english());
         let theme = Theme::light();
 
         let at_rest = draw(Content::FollowUp(&follow_up), &layout, None, None, false);
@@ -466,5 +491,36 @@ mod tests {
         );
         assert_eq!(over_skip.fills.len(), 4);
         assert_eq!(over_skip.fills[2], theme.button_hover);
+    }
+
+    #[test]
+    fn a_card_in_another_language_draws_that_languages_words() {
+        let german = Words::for_language("de").expect("German is built in");
+        let follow_up = FollowUp::text("Was ist schiefgelaufen?");
+        let layout = follow_up_layout(&follow_up, &german);
+        let asked = draw_in(
+            &german,
+            Content::FollowUp(&follow_up),
+            &layout,
+            None,
+            None,
+            false,
+        );
+        assert!(asked.calls.contains(&"line-text Überspringen".to_owned()));
+        assert!(asked.calls.contains(&"line-text Senden".to_owned()));
+        assert!(!asked.calls.iter().any(|call| call.ends_with("Skip")));
+
+        let thanked = draw_in(
+            &german,
+            Content::Thanks,
+            &layout::thanks(),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            thanked.calls.last().map(String::as_str),
+            Some("line-text Danke")
+        );
     }
 }

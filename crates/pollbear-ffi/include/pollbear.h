@@ -197,6 +197,29 @@ void pollbear_forget(PollBearPanel *panel);
 /* Whether a card is up right now. */
 bool pollbear_is_visible(PollBearPanel *panel);
 
+/* ---- The card's own words ---------------------------------------------- */
+
+/* A card supplies five words itself: the Skip and Send of a follow-up, the
+ * thank-you, and what a screen reader calls the card and its close button.
+ * They are in English until you say otherwise. PollBear does not go by the
+ * computer's language: the question is yours, and only you know what
+ * language you wrote it in.
+ *
+ * This puts them in a language that comes built in, named the way operating
+ * systems name it: "de", "pt-BR", "zh-Hant". It returns false, and changes
+ * nothing, if that language does not come built in. A card that is up
+ * changes at once. */
+bool pollbear_set_language(PollBearPanel *panel, const char *tag);
+
+/* Replace any of the five with words of your own. NULL or an empty string
+ * leaves that word as it is. */
+void pollbear_set_words(PollBearPanel *panel,
+                        const char *survey,
+                        const char *close,
+                        const char *skip,
+                        const char *send,
+                        const char *thanks);
+
 /* ---- Sending answers somewhere ----------------------------------------- */
 
 /* Send a row to a table in a Supabase project each time a card is shown,

@@ -8,19 +8,31 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::num::NonZeroIsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
-#[cfg(feature = "http")]
 use std::sync::Mutex;
 use std::time::Duration;
 
-use pollbear::{After, AnswerValue, App, Event, FollowUp, Limits, PollBear, Rule, Survey};
+use pollbear::{After, AnswerValue, App, Event, FollowUp, Limits, PollBear, Rule, Survey, Words};
 use raw_window_handle::{AppKitWindowHandle, RawWindowHandle, Win32WindowHandle};
 
 /// Opaque handle to a card attached to one host window.
 pub struct PollBearPanel {
     bear: PollBear,
+    /// The card's own words as last set through here, so that
+    /// `pollbear_set_words` can change some of them and keep the rest.
+    words: Mutex<Words>,
     /// Set by `pollbear_set_app`, for the functions that send answers.
     #[cfg(feature = "http")]
     app: Mutex<Option<App>>,
+}
+
+impl PollBearPanel {
+    /// Change the card's own words and hand them to the card.
+    fn change_words(&self, change: impl FnOnce(Words) -> Words) {
+        if let Ok(mut words) = self.words.lock() {
+            *words = change(words.clone());
+            self.bear.set_words(words.clone());
+        }
+    }
 }
 
 /// A question for a card, being put together. Made by
@@ -120,6 +132,7 @@ fn into_handle(raw: RawWindowHandle) -> *mut PollBearPanel {
     match unsafe { PollBear::attach_raw(raw) } {
         Ok(bear) => Box::into_raw(Box::new(PollBearPanel {
             bear,
+            words: Mutex::new(Words::english()),
             #[cfg(feature = "http")]
             app: Mutex::new(None),
         })),
@@ -245,6 +258,30 @@ impl Told {
             text: pointer(&self.text),
         }
     }
+}
+
+/// `words` with each of `replacements` that was given put in: the card's
+/// name, then close, skip, send and the thank-you. One that was not given,
+/// or has nothing in it, leaves its word as it is.
+fn words_with(words: Words, replacements: [Option<String>; 5]) -> Words {
+    let [survey, close, skip, send, thanks] = replacements;
+    let mut words = words;
+    if let Some(word) = survey {
+        words = words.survey(word);
+    }
+    if let Some(word) = close {
+        words = words.close(word);
+    }
+    if let Some(word) = skip {
+        words = words.skip(word);
+    }
+    if let Some(word) = send {
+        words = words.send(word);
+    }
+    if let Some(word) = thanks {
+        words = words.thanks(word);
+    }
+    words
 }
 
 /// The rule for `event` with the settings in `options`, if any were given.
@@ -712,6 +749,64 @@ pub unsafe extern "C" fn pollbear_set_gap(panel: *mut PollBearPanel, seconds: u6
                 .bear
                 .set_limits(Limits::default().gap(Duration::from_secs(seconds)));
         }
+    });
+}
+
+/// Put the card's own words (the Skip and Send of a follow-up, the
+/// thank-you, and what a screen reader calls the card and its close button)
+/// in a language that comes built in, named the way operating systems name
+/// it: "de", "pt-BR", "zh-Hant". Returns false, and changes nothing, if
+/// that language does not come built in. A card is in English until this is
+/// called.
+///
+/// # Safety
+/// `panel` must be null or come from an attach function and not be freed.
+/// `tag` must be null or NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pollbear_set_language(
+    panel: *mut PollBearPanel,
+    tag: *const c_char,
+) -> bool {
+    guard(false, || {
+        // SAFETY: per this function's contract.
+        let (Some(panel), Some(tag)) = (unsafe { panel.as_ref() }, unsafe { string_from(tag) })
+        else {
+            return false;
+        };
+        match Words::for_language(&tag) {
+            Some(words) => {
+                panel.change_words(|_| words);
+                true
+            }
+            None => false,
+        }
+    })
+}
+
+/// Replace any of the card's own words with words of yours. A null or empty
+/// string leaves that word as it is.
+///
+/// # Safety
+/// `panel` must be null or come from an attach function and not be freed.
+/// Each string must be null or NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pollbear_set_words(
+    panel: *mut PollBearPanel,
+    survey: *const c_char,
+    close: *const c_char,
+    skip: *const c_char,
+    send: *const c_char,
+    thanks: *const c_char,
+) {
+    guard((), || {
+        // SAFETY: per this function's contract.
+        let Some(panel) = (unsafe { panel.as_ref() }) else {
+            return;
+        };
+        // SAFETY: per this function's contract.
+        let replacements =
+            [survey, close, skip, send, thanks].map(|word| unsafe { string_from(word) });
+        panel.change_words(|words| words_with(words, replacements));
     });
 }
 
@@ -1290,6 +1385,39 @@ mod tests {
     }
 
     #[test]
+    fn only_the_words_that_were_given_are_replaced() {
+        let german = Words::for_language("de").expect("German is built in");
+        let given = |word: &str| Some(word.to_owned());
+
+        // Nothing given: nothing changes.
+        assert_eq!(words_with(german.clone(), [const { None }; 5]), german);
+
+        // Each place in the list is its own word.
+        let mixed = words_with(
+            german.clone(),
+            [None, None, given("Später"), None, given("Vielen Dank")],
+        );
+        assert_eq!(mixed, german.clone().skip("Später").thanks("Vielen Dank"));
+        let named = words_with(
+            Words::english(),
+            [given("Poll"), given("Dismiss"), None, given("Submit"), None],
+        );
+        assert_eq!(
+            named,
+            Words::english()
+                .survey("Poll")
+                .close("Dismiss")
+                .send("Submit")
+        );
+
+        // A word with nothing in it is the same as one that was not given.
+        assert_eq!(
+            words_with(german.clone(), [given(""), given("  "), None, None, None]),
+            german
+        );
+    }
+
+    #[test]
     fn null_panels_are_ignored_everywhere() {
         let text = c("x");
         let null = std::ptr::null_mut();
@@ -1309,6 +1437,15 @@ mod tests {
             pollbear_track(null, text.as_ptr());
             pollbear_set_quiet(null, true);
             pollbear_set_gap(null, 0);
+            assert!(!pollbear_set_language(null, text.as_ptr()));
+            pollbear_set_words(
+                null,
+                text.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                text.as_ptr(),
+            );
             pollbear_forget(null);
             assert!(!pollbear_is_visible(null));
             pollbear_hide(null);
