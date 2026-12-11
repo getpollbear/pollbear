@@ -136,7 +136,10 @@ pub use survey::{
 pub use words::Words;
 
 /// Why PollBear could not attach to a window.
+///
+/// More reasons may be added, so a `match` on this needs a `_` arm.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// PollBear has no panel for this operating system yet.
     UnsupportedPlatform,

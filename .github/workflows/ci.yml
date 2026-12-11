@@ -36,6 +36,17 @@ jobs:
       - name: Toolchain
         run: rustup update stable && rustup default stable
 
+      # The library says in its manifest which Rust is the oldest it builds
+      # with (`rust-version`). That promise is worth what this step checks:
+      # the library alone, with everything in it, built by exactly that Rust.
+      - name: The oldest Rust the library promises
+        shell: bash
+        run: |
+          oldest=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' crates/pollbear/Cargo.toml)
+          echo "building with Rust $oldest"
+          rustup toolchain install "$oldest" --profile minimal
+          cargo "+$oldest" check --locked -p pollbear --features http,selftest
+
       # The library twice: as an app would build it, and with everything
       # compiled in. The second run sends real requests through the system's
       # networking to a server on the loopback address, which is the only

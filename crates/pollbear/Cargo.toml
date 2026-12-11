@@ -4,7 +4,23 @@ description = "A tiny native survey card for desktop apps"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["survey", "feedback", "nps", "gui", "desktop"]
+categories = ["gui", "os::macos-apis", "os::windows-apis", "accessibility"]
+# The oldest Rust this promises to build with. CI builds it with exactly
+# that on every push, so the promise is kept or the build goes red.
+rust-version = "1.88"
+# The switch: take this line out on the day the first version is to go to
+# crates.io, and not before.
+publish = false
+
+# The card exists on macOS and Windows only, so that is where the hosted
+# docs are built, with the feature that adds the `http` module.
+[package.metadata.docs.rs]
+default-target = "aarch64-apple-darwin"
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"]
+features = ["http"]
 
 [features]
 # The scripted checks the example hosts run. It can move and resize the host

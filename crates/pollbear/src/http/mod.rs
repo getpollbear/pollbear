@@ -216,7 +216,10 @@ impl Builder {
 }
 
 /// Why [`Builder::start`] failed.
+///
+/// More reasons may be added, so a `match` on this needs a `_` arm.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum StartError {
     /// No data folder could be worked out for this app. Pass one with
     /// [`App::storage_dir`].

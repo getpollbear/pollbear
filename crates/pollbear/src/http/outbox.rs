@@ -27,7 +27,10 @@ pub(crate) struct Endpoint {
 }
 
 /// Why an answer was not delivered. Passed to the sink's error callback.
+///
+/// More reasons may be added, so a `match` on this needs a `_` arm.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DeliveryError {
     /// The server answered with a status that will not change on a retry
     /// (a bad key, a missing table, a row it refuses). The answer was dropped.
