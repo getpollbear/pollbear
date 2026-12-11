@@ -389,7 +389,8 @@ impl Panel {
     }
 
     /// Ask for the keyboard to go into the text box the way a screen reader
-    /// does. Not asked of this card yet, so always false.
+    /// does. Not asked from in here, so always false: this card is asked
+    /// from outside the app, by `tools/screen-reader-probe`.
     pub(crate) fn debug_focus_text_box(&self) -> bool {
         false
     }

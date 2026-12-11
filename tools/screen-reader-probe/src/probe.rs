@@ -1,7 +1,9 @@
 use std::ffi::c_void;
-use std::process::{Child, Command};
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::System::Com::{
@@ -10,12 +12,17 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     AccessibleObjectFromWindow, CUIAutomation, IAccessible, IUIAutomation, IUIAutomationElement,
-    IUIAutomationInvokePattern, TreeScope_Descendants, UIA_ButtonControlTypeId,
-    UIA_EditControlTypeId, UIA_InvokePatternId, UIA_PaneControlTypeId, UIA_TextControlTypeId,
+    IUIAutomationInvokePattern, IUIAutomationValuePattern, TreeScope_Descendants,
+    UIA_ButtonControlTypeId, UIA_EditControlTypeId, UIA_InvokePatternId, UIA_PaneControlTypeId,
+    UIA_TextControlTypeId, UIA_ValuePatternId,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_CHILD, GW_HWNDNEXT, GetClassNameW, GetWindow, GetWindowThreadProcessId,
-    OBJID_CLIENT,
+    EnumWindows, GUITHREADINFO, GW_CHILD, GW_HWNDNEXT, GetClassNameW, GetForegroundWindow,
+    GetGUIThreadInfo, GetWindow, GetWindowThreadProcessId, OBJID_CLIENT,
 };
 use windows::core::{BOOL, Interface, Result};
 
@@ -23,6 +30,14 @@ use windows::core::{BOOL, Interface, Result};
 const ROLE_TEXT: i32 = 41;
 const ROLE_TEXT_BOX: i32 = 42;
 const ROLE_BUTTON: i32 = 43;
+
+/// The older interface's words for "take the keyboard" and "has the
+/// keyboard".
+const TAKE_KEYBOARD: i32 = 0x1;
+const HAS_KEYBOARD: i32 = 0x4;
+
+/// What is typed into the follow-up's text box.
+const WORDS: &str = "by ear";
 
 /// One thing UI Automation finds on the card.
 struct Thing {
@@ -33,6 +48,7 @@ struct Thing {
     off_screen: bool,
     /// The way to press it, if it can be pressed.
     press: Option<IUIAutomationInvokePattern>,
+    element: IUIAutomationElement,
 }
 
 impl Thing {
@@ -70,11 +86,15 @@ pub fn run() -> i32 {
             }
         };
 
-    let problems = whole_card(&automation, &host);
+    let mut problems = whole_card(&automation, &host);
+    for way in [Way::Automation, Way::Older] {
+        println!();
+        problems.extend(typed_follow_up(&automation, &host, way));
+    }
 
     println!();
     if problems.is_empty() {
-        println!("a screen reader finds everything and can press it");
+        println!("a screen reader finds everything, can press it, and can type the follow-up");
         0
     } else {
         for problem in &problems {
@@ -212,6 +232,373 @@ fn whole_card(automation: &IUIAutomation, host: &str) -> Vec<String> {
     problems
 }
 
+/// The two interfaces a screen reader may ask through.
+#[derive(Clone, Copy)]
+enum Way {
+    /// UI Automation, which Narrator uses.
+    Automation,
+    /// The older one, which NVDA and JAWS use for controls like these.
+    Older,
+}
+
+impl Way {
+    fn name(self) -> &'static str {
+        match self {
+            Way::Automation => "UI Automation",
+            Way::Older => "the older interface",
+        }
+    }
+}
+
+/// The card's text box, as one interface or the other gives it.
+enum TextBox<'a> {
+    Automation(&'a IUIAutomation, &'a IUIAutomationElement),
+    Older(&'a IAccessible),
+}
+
+impl TextBox<'_> {
+    /// Ask for the keyboard to be in the box, which is what a screen reader
+    /// does when typing is to go there. Whether the request was taken.
+    fn ask_for_keyboard(&self) -> bool {
+        // SAFETY: COM calls on live objects.
+        unsafe {
+            match self {
+                TextBox::Automation(_, element) => element.SetFocus().is_ok(),
+                TextBox::Older(accessible) => {
+                    accessible.accSelect(TAKE_KEYBOARD, &itself()).is_ok()
+                }
+            }
+        }
+    }
+
+    /// Whether the box says it has the keyboard.
+    fn says_it_has_keyboard(&self) -> bool {
+        // SAFETY: COM calls on live objects.
+        unsafe {
+            match self {
+                TextBox::Automation(automation, element) => {
+                    element
+                        .CurrentHasKeyboardFocus()
+                        .is_ok_and(|has| has.as_bool())
+                        && automation
+                            .GetFocusedElement()
+                            .and_then(|focused| automation.CompareElements(&focused, *element))
+                            .is_ok_and(|same| same.as_bool())
+                }
+                TextBox::Older(accessible) => accessible
+                    .get_accState(&itself())
+                    .ok()
+                    .and_then(|state| i32::try_from(&state).ok())
+                    .is_some_and(|state| state & HAS_KEYBOARD != 0),
+            }
+        }
+    }
+
+    /// What the box holds.
+    fn holds(&self) -> String {
+        // SAFETY: COM calls on live objects.
+        unsafe {
+            match self {
+                TextBox::Automation(_, element) => element
+                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    .and_then(|value| value.CurrentValue())
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+                TextBox::Older(accessible) => accessible
+                    .get_accValue(&itself())
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+            }
+        }
+    }
+}
+
+/// What the host has printed so far, line by line.
+type Heard = Arc<Mutex<Vec<String>>>;
+
+/// Where the keyboard is, as Windows itself tells it.
+struct Keyboard {
+    /// The window in front.
+    foreground: HWND,
+    /// The window key presses go to.
+    focus: HWND,
+    /// The process the window in front belongs to.
+    process: u32,
+}
+
+impl Keyboard {
+    fn now() -> Self {
+        // SAFETY: Win32 queries with valid out-pointers.
+        unsafe {
+            let foreground = GetForegroundWindow();
+            let mut process = 0u32;
+            GetWindowThreadProcessId(foreground, Some(&mut process));
+            let mut info = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            // Thread 0 means whichever thread has the keyboard.
+            let focus = match GetGUIThreadInfo(0, &mut info) {
+                Ok(()) => info.hwndFocus,
+                Err(_) => HWND::default(),
+            };
+            Keyboard {
+                foreground,
+                focus,
+                process,
+            }
+        }
+    }
+
+    fn said(&self, host: u32) -> String {
+        format!(
+            "the window in front is {} of {}, and key presses go to {}",
+            named(self.foreground),
+            if self.process == host {
+                "the host"
+            } else {
+                "another program"
+            },
+            named(self.focus),
+        )
+    }
+}
+
+/// A window by the name of its class, for printing.
+fn named(window: HWND) -> String {
+    if window.is_invalid() {
+        "no window".to_owned()
+    } else {
+        format!("a '{}'", class_of(window))
+    }
+}
+
+/// The follow-up as someone using a screen reader answers it, through one
+/// interface: ask for the keyboard to be in the text box, type, and send.
+/// Returns what was wrong.
+fn typed_follow_up(automation: &IUIAutomation, host: &str, way: Way) -> Vec<String> {
+    println!("typing the follow-up through {}:", way.name());
+    let (mut child, heard) = start_listening(host);
+    let mut problems = Vec::new();
+    type_into_card(automation, child.id(), &heard, way, &mut problems);
+    let _ = child.kill();
+    let _ = child.wait();
+    problems
+        .into_iter()
+        .map(|problem| format!("typing through {}: {problem}", way.name()))
+        .collect()
+}
+
+fn type_into_card(
+    automation: &IUIAutomation,
+    process: u32,
+    heard: &Heard,
+    way: Way,
+    problems: &mut Vec<String>,
+) {
+    let Some(card) = find_card(process) else {
+        problems.push("the card was not found among the host's windows".to_owned());
+        return;
+    };
+    let things = describe(automation, card).unwrap_or_default();
+    let older = describe_older(card);
+    if !press(way, &things, &older, "Bad") {
+        problems.push("Bad could not be pressed, so the follow-up never came up".to_owned());
+        return;
+    }
+    sleep(Duration::from_secs(2));
+
+    println!("after Bad was pressed:");
+    let things = describe(automation, card).unwrap_or_default();
+    let older = describe_older(card);
+    let text_box = match way {
+        Way::Automation => things
+            .iter()
+            .find(|thing| thing.kind == "Edit")
+            .map(|thing| TextBox::Automation(automation, &thing.element)),
+        Way::Older => older
+            .iter()
+            .find(|control| control.role == ROLE_TEXT_BOX)
+            .map(|control| TextBox::Older(&control.accessible)),
+    };
+    let (Some(text_box), Some(window)) = (text_box, text_box_window(card)) else {
+        problems.push("the follow-up has no text box".to_owned());
+        return;
+    };
+
+    // The keyboard has to be the host's to begin with, or there is nothing
+    // to move.
+    let before = Keyboard::now();
+    println!("  before asking, {}", before.said(process));
+    if before.process != process {
+        problems.push(
+            "the host did not have the keyboard to begin with, so moving it could not be tried"
+                .to_owned(),
+        );
+        return;
+    }
+
+    let asked = text_box.ask_for_keyboard();
+    sleep(Duration::from_millis(700));
+    let says = text_box.says_it_has_keyboard();
+    let after = Keyboard::now();
+    // What Windows says counts: the box is where key presses go.
+    let there = after.focus == window;
+    println!(
+        "  after asking for the keyboard to be in the text box: request taken: {asked}; \
+         the box says it has the keyboard: {says}; {}",
+        after.said(process)
+    );
+    if !(asked && says && there) {
+        problems.push(format!(
+            "asking for the keyboard to be in the text box did not put it there \
+             (request taken: {asked}; the box says it has it: {says}; \
+             Windows says key presses go to the box: {there})"
+        ));
+    }
+    if !there {
+        // Typing now would land in some other window.
+        return;
+    }
+
+    // Real key presses, which Windows gives to whatever has the keyboard.
+    if !type_keys(WORDS) {
+        problems.push("Windows refused the key presses".to_owned());
+        return;
+    }
+    sleep(Duration::from_millis(600));
+    let holds = text_box.holds();
+    println!("  after typing '{WORDS}', the box holds '{holds}'");
+    if holds != WORDS {
+        problems.push(format!(
+            "'{WORDS}' was typed with the keyboard in the text box, which then held '{holds}'"
+        ));
+    }
+
+    // Send it. The host has to be told, and to get the keyboard back.
+    if !press(way, &things, &older, "Send") {
+        problems.push("Send could not be pressed".to_owned());
+        return;
+    }
+    sleep(Duration::from_millis(400));
+    println!("after Send was pressed:");
+    let thanks = describe(automation, card).unwrap_or_default();
+    expect(
+        problems,
+        "after Send was pressed",
+        &thanks,
+        &["Text: Thanks"],
+    );
+
+    let told = || {
+        heard.lock().is_ok_and(|lines| {
+            lines
+                .iter()
+                .any(|line| line.contains("\"q2\"") && line.contains(WORDS))
+        })
+    };
+    let patience = Instant::now();
+    while !told() && patience.elapsed() < Duration::from_secs(2) {
+        sleep(Duration::from_millis(100));
+    }
+    if !told() {
+        problems.push(format!("the host was not told that '{WORDS}' was sent"));
+    }
+    let end = Keyboard::now();
+    println!("  after Send, {}", end.said(process));
+    if end.foreground != before.foreground || end.focus == window {
+        problems.push("after Send the keyboard did not go back to the host's window".to_owned());
+    }
+}
+
+/// Press the button called `name` through one interface. False if it is
+/// not there or would not be pressed.
+fn press(way: Way, things: &[Thing], older: &[Older], name: &str) -> bool {
+    match way {
+        Way::Automation => things
+            .iter()
+            .find(|thing| thing.name == name)
+            .and_then(|thing| thing.press.as_ref())
+            // SAFETY: a COM call on a live pattern.
+            .is_some_and(|press| unsafe { press.Invoke() }.is_ok()),
+        Way::Older => older
+            .iter()
+            .find(|control| control.name == name && control.role == ROLE_BUTTON)
+            // SAFETY: a COM call on a live accessible object.
+            .is_some_and(|control| unsafe {
+                control.accessible.accDoDefaultAction(&itself()).is_ok()
+            }),
+    }
+}
+
+/// The window of the card's text box, to ask Windows itself about.
+fn text_box_window(card: HWND) -> Option<HWND> {
+    // SAFETY: Win32 queries on live windows.
+    unsafe {
+        let mut next = GetWindow(card, GW_CHILD).ok();
+        while let Some(window) = next {
+            if class_of(window).eq_ignore_ascii_case("edit") {
+                return Some(window);
+            }
+            next = GetWindow(window, GW_HWNDNEXT).ok();
+        }
+    }
+    None
+}
+
+/// Type `text` with real key presses, which Windows gives to whichever
+/// window has the keyboard. False if Windows refused them.
+fn type_keys(text: &str) -> bool {
+    let key = |unit: u16, flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: unit,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    for unit in text.encode_utf16() {
+        let presses = [
+            key(unit, KEYEVENTF_UNICODE),
+            key(unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
+        ];
+        // SAFETY: a Win32 call with plain data.
+        let sent = unsafe { SendInput(&presses, size_of::<INPUT>() as i32) };
+        if sent != presses.len() as u32 {
+            return false;
+        }
+        sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// Start the host with what it prints read here, and give its card time to
+/// come up. Each line is printed again and kept.
+fn start_listening(host: &str) -> (Child, Heard) {
+    let mut child = Command::new(host)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start the host");
+    let heard = Heard::default();
+    if let Some(output) = child.stdout.take() {
+        let heard = heard.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(|line| line.ok()) {
+                println!("{line}");
+                if let Ok(mut lines) = heard.lock() {
+                    lines.push(line);
+                }
+            }
+        });
+    }
+    sleep(Duration::from_secs(6));
+    (child, heard)
+}
+
 /// Start the host and give its card time to come up.
 fn start(host: &str) -> Child {
     let child = Command::new(host).spawn().expect("start the host");
@@ -322,6 +709,7 @@ unsafe fn thing_from(element: &IUIAutomationElement) -> Result<Thing> {
             press: element
                 .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                 .ok(),
+            element: element.clone(),
         })
     }
 }

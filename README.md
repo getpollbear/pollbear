@@ -28,11 +28,11 @@ waits for its event and its delay, quiet, asking once, and the gap between
 cards. They pick a score, pick from a stacked list, and type an answer into a
 follow-up. They read the card the way a screen reader does and press an answer
 through it. On macOS they also ask, as a screen reader does, for the keyboard
-to go into the follow-up's text box, and type there; nothing asks that of the
-Windows card yet. Last, they take the host through full size and minimise.
-After each step they confirm that the card is still pinned to the bottom-right
-corner and that the keyboard never left the host, except while the follow-up's
-text box was being typed into.
+to go into the follow-up's text box, and type there. The Windows card is asked
+the same from outside the app, by `tools/screen-reader-probe`. Last, they take
+the host through full size and minimise. After each step they confirm that the
+card is still pinned to the bottom-right corner and that the keyboard never
+left the host, except while the follow-up's text box was being typed into.
 
 The macOS results are from a developer machine. The Windows results are from
 a hosted CI runner (one small screen at 100% scale), where the script clicks

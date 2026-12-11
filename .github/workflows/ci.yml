@@ -124,7 +124,8 @@ jobs:
       # older one, which NVDA and JAWS use for controls like these. The
       # probe starts the winit host itself, prints all it is told, and fails
       # if the question, an answer or a button is missing or cannot be
-      # pressed. See tools/screen-reader-probe.
+      # pressed, or if the follow-up cannot be typed after asking for the
+      # keyboard to be in its text box. See tools/screen-reader-probe.
       - name: What a screen reader finds
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         timeout-minutes: 3

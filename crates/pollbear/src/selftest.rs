@@ -48,7 +48,7 @@ struct Test {
     notes: RefCell<Vec<(&'static str, String)>>,
     host_had_focus: Cell<bool>,
     /// Whether the card's text box was asked, the way a screen reader asks,
-    /// to take the keyboard. Not every platform's card is asked yet.
+    /// to take the keyboard. Only the Mac card is asked from in here.
     reader_asked_for_keyboard: Cell<bool>,
     /// How many events there were at the last `mark_events`.
     marked: Cell<usize>,
