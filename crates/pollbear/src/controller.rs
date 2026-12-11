@@ -61,8 +61,9 @@ pub(crate) trait Surface {
     /// Put a text box on the card at `rect`, showing `placeholder` until
     /// something is typed. If the box is already up, move it and keep what
     /// is in it. The box takes the keyboard only when the person clicks into
-    /// it, and tells the controller through `text_focus_changed`,
-    /// `text_submitted` and `text_cancelled`.
+    /// it or their screen reader asks for the keyboard to be there, and
+    /// tells the controller through `text_focus_changed`, `text_submitted`
+    /// and `text_cancelled`.
     fn show_text_box(&self, _rect: layout::Rect, _placeholder: &str) {}
     /// Take the text box away and forget what is in it. If it had the
     /// keyboard, the host gets it back.

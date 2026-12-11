@@ -381,6 +381,19 @@ impl Panel {
         }
     }
 
+    /// Whether a press is offered for the buttons only. Not asked here:
+    /// the things on this card are Windows' own controls, and Windows says
+    /// what each can do.
+    pub(crate) fn debug_press_offered(&self) -> Option<(bool, String)> {
+        None
+    }
+
+    /// Ask for the keyboard to go into the text box the way a screen reader
+    /// does. Not asked of this card yet, so always false.
+    pub(crate) fn debug_focus_text_box(&self) -> bool {
+        false
+    }
+
     /// The card's child windows, front to back.
     fn children(&self) -> Vec<HWND> {
         let mut children = Vec::new();

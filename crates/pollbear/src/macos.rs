@@ -7,8 +7,9 @@
 //! decides how the card behaves: that is `controller.rs`.
 //!
 //! The panel never takes the keyboard, with one exception: a follow-up puts
-//! an `NSTextField` on the card, and clicking into that field makes the
-//! panel the key window until the follow-up is sent, skipped or closed.
+//! a text field on the card, and clicking into that field makes the panel
+//! the key window until the follow-up is sent, skipped or closed. A screen
+//! reader that asks for the keyboard to be in the field gets the same.
 //!
 //! The card is drawn, not built from controls, so a screen reader would find
 //! nothing in it. The view therefore says what it holds: it is a group
@@ -32,8 +33,8 @@ use objc2_app_kit::{
     NSAccessibilityPostNotification, NSAccessibilityPostNotificationWithUserInfo,
     NSAccessibilityPriorityKey, NSAccessibilityPriorityLevel, NSAccessibilityStaticTextRole,
     NSAccessibilityUnignoredDescendant, NSAppearanceCustomization, NSAppearanceNameAqua,
-    NSAppearanceNameDarkAqua, NSBackingStoreType, NSBezierPath, NSColor, NSEvent, NSFocusRingType,
-    NSFont, NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular,
+    NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType, NSBezierPath, NSColor, NSControl,
+    NSEvent, NSFocusRingType, NSFont, NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular,
     NSForegroundColorAttributeName, NSLineBreakMode, NSLineCapStyle, NSLineJoinStyle,
     NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName, NSResponder, NSStringDrawing,
     NSStringDrawingOptions, NSStringNSExtendedStringDrawing, NSTextAlignment, NSTextField,
@@ -220,7 +221,7 @@ impl Surface for Panel {
             return;
         }
 
-        let field = NSTextField::initWithFrame(inner.mtm.alloc(), frame);
+        let field: Retained<NSTextField> = BoxField::new(inner.mtm, frame).into_super();
         // The card draws the box. The field is only the text in it.
         field.setBordered(false);
         field.setBezeled(false);
@@ -248,7 +249,8 @@ impl Surface for Panel {
         }
         inner.view.addSubview(&field);
         // From here on a click in the field may make the panel the key
-        // window. Clicks elsewhere on the card still do not.
+        // window, and so may a screen reader that asks for the keyboard to
+        // be in the field. Clicks elsewhere on the card still do not.
         inner.panel.ivars().accepts_key.set(true);
         *inner.text_field.borrow_mut() = Some(field);
     }
@@ -561,6 +563,55 @@ impl CardPanel {
     }
 }
 
+define_class!(
+    // SAFETY:
+    // - NSTextField allows subclassing, and the one override does what
+    //   NSTextField does before it adds to it.
+    // - BoxField does not implement Drop.
+    #[unsafe(super(NSTextField, NSControl, NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PollBearBoxField"]
+    struct BoxField;
+
+    impl BoxField {
+        /// The request that puts the keyboard in the box without a click,
+        /// which is how a screen reader gets it there. AppKit's own answer
+        /// is to make the box its window's first responder. That moves no
+        /// keys while the window is not the key window, and the card's
+        /// panel is not until someone clicks into the box. So the panel
+        /// takes the keyboard here, as it does for that click.
+        #[unsafe(method(setAccessibilityFocused:))]
+        fn set_accessibility_focused(&self, focused: bool) {
+            // SAFETY: the method this overrides, with the argument it was
+            // given.
+            let _: () = unsafe { msg_send![super(self), setAccessibilityFocused: focused] };
+            guard((), || {
+                if !focused {
+                    return;
+                }
+                let Some(window) = self.window() else {
+                    return;
+                };
+                // Only in the app the person is using: asking this of an
+                // app in the background must not take the keyboard from
+                // the one in front.
+                let in_front = NSApplication::sharedApplication(self.mtm()).isActive();
+                if in_front && !window.isKeyWindow() && window.canBecomeKeyWindow() {
+                    window.makeKeyWindow();
+                }
+            });
+        }
+    }
+);
+
+impl BoxField {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        // SAFETY: NSTextField's designated initializer.
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+}
+
 /// What a screen reader was given for the card: the things on it, and the
 /// elements made for them.
 type Spoken = (Vec<Item>, Retained<NSArray<AnyObject>>);
@@ -853,6 +904,21 @@ define_class!(
                 };
                 window.convertRectToScreen(view.convertRect_toView(self.ivars().rect, None))
             })
+        }
+
+        /// Whether a screen reader may be offered `selector`. A press is
+        /// offered for buttons only: without this, the question's words
+        /// would say they can be pressed, because the press below exists
+        /// for every element.
+        #[unsafe(method(isAccessibilitySelectorAllowed:))]
+        fn is_selector_allowed(&self, selector: Sel) -> bool {
+            if selector == sel!(accessibilityPerformPress) {
+                self.ivars().hit.is_some()
+            } else {
+                // SAFETY: the method this overrides, with the argument it
+                // was given.
+                unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
+            }
         }
 
         /// A screen reader pressed this.

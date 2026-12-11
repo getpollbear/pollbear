@@ -63,6 +63,14 @@ impl Panel {
         false
     }
 
+    pub(crate) fn debug_press_offered(&self) -> Option<(bool, String)> {
+        None
+    }
+
+    pub(crate) fn debug_focus_text_box(&self) -> bool {
+        false
+    }
+
     pub(crate) fn debug_render_png(&self, _path: &Path) -> io::Result<()> {
         Err(io::Error::other("unsupported platform"))
     }

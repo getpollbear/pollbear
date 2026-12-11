@@ -20,14 +20,16 @@
 | Tauri | passes | passes |
 | SwiftUI, through the C interface | passes | not applicable |
 
-"Passes" means the scripted checks (see below), 65 of them. They show a card,
-look for its rounded edge and shadow, resize and move the host, click an
-answer, show a card from another thread, and make one listener panic on
-purpose. Then they leave the asking to rules: a card that waits for its event
-and its delay, quiet, asking once, and the gap between cards. They pick a
-score, pick from a stacked list, and type an answer into a follow-up. They
-read the card the way a screen reader does and press an answer through it.
-Last, they take the host through full size and minimise.
+"Passes" means the scripted checks (see below): 65 of them on Windows and 69
+on macOS. They show a card, look for its rounded edge and shadow, resize and
+move the host, click an answer, show a card from another thread, and make one
+listener panic on purpose. Then they leave the asking to rules: a card that
+waits for its event and its delay, quiet, asking once, and the gap between
+cards. They pick a score, pick from a stacked list, and type an answer into a
+follow-up. They read the card the way a screen reader does and press an answer
+through it. On macOS they also ask, as a screen reader does, for the keyboard
+to go into the follow-up's text box, and type there; nothing asks that of the
+Windows card yet. Last, they take the host through full size and minimise.
 After each step they confirm that the card is still pinned to the bottom-right
 corner and that the keyboard never left the host, except while the follow-up's
 text box was being typed into.
@@ -125,9 +127,10 @@ A follow-up comes after any answer unless you narrow it:
 - **The text box is one line.** Return sends and Escape skips. What is typed
   is trimmed and cut off at 1000 characters.
 - **This is the one place the card takes the keyboard**, and only when the
-  person clicks into the box. While they type, your window is told it lost
-  focus, as it would be for any other window. It gets the keyboard back when
-  they send, skip or close.
+  person puts it there: by clicking into the box, or with a screen reader
+  (see below). While they type, your window is told it lost focus, as it
+  would be for any other window. It gets the keyboard back when they send,
+  skip or close.
 - **A list shows eight answers at most**, and a score eleven numbers.
 
 ## With a screen reader
@@ -142,15 +145,21 @@ The card is drawn, not built from buttons, so it says what it holds.
   screen reader's place.
 - **Answers can be pressed from the screen reader.** The card still never
   takes the keyboard by itself.
-- **macOS:** VoiceOver finds the card as a group in a window of its own.
+- **macOS:** VoiceOver finds the card as a group in a window of its own. When
+  a screen reader asks for the keyboard to be in the follow-up's text box,
+  the card takes it, as it does for a click, so the answer can be typed.
+  Only while your app is the one in front: the same request made of an app
+  in the background takes nothing from the app the person is in.
 - **Windows:** Narrator, NVDA and JAWS find real buttons and text, which the
   card puts where it draws and which draw nothing themselves. If a screen
   reader moves the keyboard onto one, Return and Space press it, Tab and the
   arrow keys move on, and Escape hands the keyboard back to your window.
 
-Two limits: the words the card supplies itself ("Survey", "Close", "Skip",
-"Send", "Thanks") are English only, and there is not yet a way to reach the
-card with the keyboard alone, without a screen reader.
+Three limits. The words the card supplies itself ("Survey", "Close", "Skip",
+"Send", "Thanks") are English only. There is not yet a way to reach the card
+with the keyboard alone, without a screen reader. And all of this has been
+checked through the interfaces screen readers use, from inside and outside
+the app, not yet by listening with one.
 
 ## Letting it pick the moment
 
@@ -369,7 +378,8 @@ pointer.
 The follow-up's text box is the system's own one-line text field, placed
 inside the card (`NSTextField`, or an `EDIT` control), so typing, selection,
 paste and input methods behave as they do everywhere else. The card's window
-can take the keyboard only while that box is up, and only by a click into it.
+can take the keyboard only while that box is up, and only by a click into it
+or a screen reader's asking.
 
 ## What is here
 

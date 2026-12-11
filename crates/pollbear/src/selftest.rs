@@ -47,6 +47,9 @@ struct Test {
     checks: RefCell<Vec<Check>>,
     notes: RefCell<Vec<(&'static str, String)>>,
     host_had_focus: Cell<bool>,
+    /// Whether the card's text box was asked, the way a screen reader asks,
+    /// to take the keyboard. Not every platform's card is asked yet.
+    reader_asked_for_keyboard: Cell<bool>,
     /// How many events there were at the last `mark_events`.
     marked: Cell<usize>,
 }
@@ -99,6 +102,7 @@ pub(crate) fn run(controller: Rc<Controller>, handle: PollBear, host: String) {
         checks: RefCell::new(Vec::new()),
         notes: RefCell::new(Vec::new()),
         host_had_focus: Cell::new(false),
+        reader_asked_for_keyboard: Cell::new(false),
         marked: Cell::new(0),
     });
 
@@ -596,6 +600,13 @@ pub(crate) fn run(controller: Rc<Controller>, handle: PollBear, host: String) {
                             ],
                         format!("spoken={spoken:?}"),
                     );
+                    if let Some((right, found)) = t.controller.surface().debug_press_offered() {
+                        t.check_with(
+                            "a screen reader is offered a press for the buttons only",
+                            right,
+                            found,
+                        );
+                    }
                 },
             },
             Stage {
@@ -637,18 +648,63 @@ pub(crate) fn run(controller: Rc<Controller>, handle: PollBear, host: String) {
                     );
                 },
             },
+            // A screen reader can ask for the keyboard to be in the text
+            // box. Besides a click, that is the only way the card takes the
+            // keyboard.
+            Stage {
+                act: |t| {
+                    let asked = t.controller.surface().debug_focus_text_box();
+                    t.reader_asked_for_keyboard.set(asked);
+                },
+                settle_ms: 700,
+                check: |t, s| {
+                    if t.reader_asked_for_keyboard.get() {
+                        t.check(
+                            "a screen reader can move the keyboard into the box",
+                            s.panel_has_focus || !t.host_had_focus.get(),
+                            s,
+                        );
+                    }
+                },
+            },
+            Stage {
+                act: |t| {
+                    if t.reader_asked_for_keyboard.get() {
+                        t.controller.surface().debug_type("by ear");
+                    }
+                },
+                settle_ms: 700,
+                check: |t, _| {
+                    if t.reader_asked_for_keyboard.get() {
+                        let typed =
+                            crate::controller::Surface::text_box_text(t.controller.surface());
+                        t.check_with(
+                            "typing then goes into the box",
+                            typed == "by ear" || !t.host_had_focus.get(),
+                            format!("typed={typed:?}"),
+                        );
+                    }
+                },
+            },
             Stage {
                 act: |t| {
                     t.controller.surface().debug_press_spoken("Skip");
                 },
                 settle_ms: 600,
-                check: |t, _| {
+                check: |t, s| {
                     let spoken = t.controller.surface().debug_spoken();
                     t.check_with(
                         "the thank-you is read out as well",
                         said(&spoken) == [("text", "Thanks")],
                         format!("spoken={spoken:?}"),
                     );
+                    if t.reader_asked_for_keyboard.get() {
+                        t.check(
+                            "the keyboard goes back to the host after a screen reader had it",
+                            !s.panel_has_focus && s.host_has_focus == t.host_had_focus.get(),
+                            s,
+                        );
+                    }
                 },
             },
             // Back to showing by hand, for the window-state stages.

@@ -4,9 +4,9 @@
 use std::io;
 use std::path::Path;
 
-use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
+use objc2::{msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSBitmapImageFileType, NSEvent, NSEventModifierFlags, NSEventType,
     NSWindowStyleMask,
@@ -217,6 +217,48 @@ impl Panel {
                 _ => false,
             }
         }
+    }
+
+    /// Whether a press is offered for every button on the card and for
+    /// none of the words that are only read, with what was found. Each is
+    /// asked the question AppKit asks it before telling a screen reader
+    /// what can be done with it.
+    pub(crate) fn debug_press_offered(&self) -> Option<(bool, String)> {
+        let mut right = true;
+        let mut found = Vec::new();
+        for (kind, words, thing) in self.spoken_things() {
+            // The text box is AppKit's own and answers for itself.
+            let should = match kind.as_str() {
+                "text" => false,
+                "button" => true,
+                _ => continue,
+            };
+            // SAFETY: a message from the accessibility protocol, sent to an
+            // object that answers it, with the types it declares.
+            let offered: bool = unsafe {
+                msg_send![&*thing, isAccessibilitySelectorAllowed: sel!(accessibilityPerformPress)]
+            };
+            right &= offered == should;
+            found.push(format!("{kind} {words:?} press={offered}"));
+        }
+        Some((right && !found.is_empty(), found.join(", ")))
+    }
+
+    /// Ask for the keyboard to go into the card's text box, the way a
+    /// screen reader does. The call is the one such a request arrives as:
+    /// AppKit passes it to the text field. False if there is no text box
+    /// to ask.
+    pub(crate) fn debug_focus_text_box(&self) -> bool {
+        // Not held while the field is asked: what it does next may come
+        // back to this panel.
+        let field = self.0.text_field.borrow().clone();
+        let Some(field) = field else {
+            return false;
+        };
+        // SAFETY: a message from the accessibility protocol, sent to an
+        // object that answers it, with the type it declares.
+        let _: () = unsafe { msg_send![&*field, setAccessibilityFocused: true] };
+        true
     }
 
     /// Each thing a screen reader finds in the card: its kind, what is said
