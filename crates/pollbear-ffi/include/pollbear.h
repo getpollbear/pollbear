@@ -3,6 +3,8 @@
  * The attach functions must be called on the UI thread (the main thread on
  * macOS). Everything else may be called from any thread. Strings are
  * NUL-terminated UTF-8 and are copied before a function returns.
+ *
+ * SPDX-License-Identifier: MIT OR Apache-2.0
  */
 #ifndef POLLBEAR_H
 #define POLLBEAR_H
