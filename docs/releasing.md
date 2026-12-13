@@ -12,12 +12,15 @@ whole page before starting.
 
 1. **Choose the version** and put it in `Cargo.toml` at the top of the
    repository (`version` under `[workspace.package]`). Build once so that
-   `Cargo.lock` takes it, then commit and push both.
-2. **Wait for CI to pass** on that commit. It builds the library with the
+   `Cargo.lock` takes it.
+2. **Say what changed.** In `CHANGELOG.md`, move what is under "Not released
+   yet" under a heading for the version, and leave "Not released yet" empty
+   above it. Commit it with the two files from the first step, and push.
+3. **Wait for CI to pass** on that commit. It builds the library with the
    oldest Rust it promises, runs the scripted checks in every example app on
    Windows, reads the card as a screen reader does, and checks that
    `THIRD-PARTY-NOTICES.md` still names everything PollBear is built with.
-3. **Run the checks on a Mac.** CI does not, unless its Mac job is started by
+4. **Run the checks on a Mac.** CI does not, unless its Mac job is started by
    hand: `POLLBEAR_SELFTEST=1 POLLBEAR_SELFTEST_FULL=1` with each example
    app, as [How it is checked](https://pollbear.io/docs/how-it-works#how-it-is-checked) describes.
    The Mac has to be unlocked and left alone while they run.
