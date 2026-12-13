@@ -19,7 +19,7 @@ let library: Target =
         name: "PollBearFFI",
         // swift/package-release.sh writes these two lines when a release is
         // made. Until the first one they point at nothing.
-        url: "https://github.com/beb050123/pollbear/releases/download/v0.0.0/PollBearFFI.xcframework.zip",
+        url: "https://github.com/getpollbear/pollbear/releases/download/v0.0.0/PollBearFFI.xcframework.zip",
         checksum: "0000000000000000000000000000000000000000000000000000000000000000"
     )
 

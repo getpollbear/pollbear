@@ -4,5 +4,5 @@ contact_links:
     url: https://pollbear.io/docs
     about: The guides cover each toolkit, when to ask, sending answers, languages and screen readers.
   - name: A security problem
-    url: https://github.com/beb050123/pollbear/security/advisories/new
+    url: https://github.com/getpollbear/pollbear/security/advisories/new
     about: Please report it privately, not in an issue.

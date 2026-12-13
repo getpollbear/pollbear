@@ -91,7 +91,7 @@ but a line. The library is free, and complete without it.
 
 ## Where it stands
 
-![CI](https://github.com/beb050123/pollbear/actions/workflows/ci.yml/badge.svg)
+![CI](https://github.com/getpollbear/pollbear/actions/workflows/ci.yml/badge.svg)
 
 | Host | macOS | Windows |
 |---|---|---|

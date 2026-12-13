@@ -14,7 +14,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/beb050123/pollbear"
+repository = "https://github.com/getpollbear/pollbear"
 # Nothing in this workspace goes to crates.io by accident. The library has a
 # switch of its own for the day it should.
 publish = false
