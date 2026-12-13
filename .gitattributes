@@ -1,0 +1,4 @@
+# Shell scripts keep their line endings wherever they are checked out. On
+# Windows, git's usual setting gives text files carriage returns, and a shell
+# stops at the first one. CI runs tools/check-notices.sh there.
+*.sh text eol=lf
