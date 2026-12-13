@@ -23,7 +23,8 @@ of yours.
   and report what happens in your app. It asks once, never more than one
   card a week, and never while you have asked for quiet.
 - **The answers are yours.** A callback, a table in your own Supabase
-  project, or any URL that takes a JSON `POST`. Nothing goes to us.
+  project, or any URL that takes a JSON `POST`. Nothing goes to us unless
+  you send it there.
 - **Readable by screen readers**, and its own words come in 28 languages.
 - **For Rust, Swift and C.** Checked in winit, egui, iced, Tauri and SwiftUI.
 
@@ -75,6 +76,18 @@ The guides live on the website, at [pollbear.io/docs](https://pollbear.io/docs).
 | [With a screen reader](https://pollbear.io/docs/screen-readers) | What is read, pressed and typed with VoiceOver, Narrator, NVDA and JAWS |
 | [From Swift, and from C](https://pollbear.io/docs/swift) | The Swift package, finding your window in SwiftUI, and the C header |
 | [How it works, and how it is checked](https://pollbear.io/docs/how-it-works) | The native panels, the scripted checks, and what is in the repository |
+
+## Reading the answers
+
+The library ends where the answers arrive: in your code, your table or your
+URL. What you make of them from there is yours to build.
+
+If you would rather not build it, [pollbear.io](https://pollbear.io) keeps
+the answers for you and shows how many people were asked, how many answered,
+what they chose and what they wrote. That is the paid plan, and
+[its dashboard can be tried with sample data](https://pollbear.io/demo).
+Sending to it uses the library's own webhook, so nothing in your app changes
+but a line. The library is free, and complete without it.
 
 ## Where it stands
 
