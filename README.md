@@ -136,6 +136,9 @@ An app that ships PollBear also carries the few libraries PollBear is built
 with. [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) is their notice, ready
 to go wherever your app lists its acknowledgements.
 
+The name PollBear and the bear logo are not part of either licence.
+[TRADEMARKS.md](TRADEMARKS.md) says what they may be used for.
+
 Unless you say otherwise, anything you intentionally submit to be included
 in PollBear, as defined in the Apache-2.0 licence, is licensed as above,
 with no further terms or conditions.
