@@ -6,7 +6,7 @@
 
 <p align="center">A tiny native survey card for desktop apps. One question, one click, gone.</p>
 
-![The card pinned to the corner of a SwiftUI window](docs/spike-swiftui.png)
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/window-dark.png"><img src="docs/window-light.png" alt="The card pinned to the corner of a SwiftUI window"></picture>
 
 PollBear asks the people using your desktop app one question, at a moment
 you choose, in a small card in the corner of your window. They click an
@@ -52,7 +52,7 @@ iced, Tauri, SwiftUI and C, with what catches people out in each.
 
 | A score | A longer list | A follow-up in words |
 |---|---|---|
-| ![A card with the numbers 0 to 10 in a row](docs/card-score.png) | ![A card with five answers stacked one under another](docs/card-list.png) | ![A card with a one-line text box, Skip and Send](docs/card-follow-up.png) |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/card-score-dark.png"><img src="docs/card-score-light.png" alt="A card with the numbers 0 to 10 in a row"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/card-list-dark.png"><img src="docs/card-list-light.png" alt="A card with five answers stacked one under another"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/card-follow-up-dark.png"><img src="docs/card-follow-up-light.png" alt="A card with a one-line text box, Skip and Send"></picture> |
 
 ```rust
 Survey::score("recommend", "How likely are you to recommend Editor?", 0, 10)
