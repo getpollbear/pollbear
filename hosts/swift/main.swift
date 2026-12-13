@@ -1,4 +1,4 @@
-// Spike host: a SwiftUI app that reaches PollBear through its C interface.
+// Example app: a SwiftUI app that reaches PollBear through its C interface.
 //
 // Build and run with ./build.sh, or ./build.sh selftest to run the scripted
 // checks and exit, or ./build.sh rules to check the rule functions of the C
@@ -297,7 +297,7 @@ struct HostApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
     var body: some Scene {
-        WindowGroup("PollBear spike: SwiftUI") {
+        WindowGroup("PollBear example: SwiftUI") {
             ContentView()
         }
     }

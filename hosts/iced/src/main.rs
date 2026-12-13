@@ -1,4 +1,5 @@
-//! Spike host: an iced app, with a text field to type in while the card is up.
+//! Example app: an iced app, with a text field to type in while the card is
+//! up.
 //!
 //! Run it normally to see and click the card, or with `POLLBEAR_SELFTEST=1`
 //! to run the scripted checks and exit.
@@ -82,7 +83,7 @@ fn view(app: &App) -> Element<'_, Message> {
 
 fn main() -> iced::Result {
     iced::application(App::default, update, view)
-        .title("PollBear spike: iced")
+        .title("PollBear example: iced")
         .window_size((760.0, 520.0))
         .subscription(|_| window::open_events().map(Message::Opened))
         .run()

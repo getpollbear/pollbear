@@ -7,7 +7,7 @@ on:
     paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
 
-# Each self-test step launches a spike host with POLLBEAR_SELFTEST set. The
+# Each self-test step launches an example app with POLLBEAR_SELFTEST set. The
 # host runs the scripted checks against a real window, prints one line of
 # JSON, and exits non-zero if any check fails. This is the only place the
 # Windows panel gets run until someone tries it on a Windows machine.
@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  spike:
+  checks:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45

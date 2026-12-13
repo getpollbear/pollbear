@@ -1,4 +1,4 @@
-//! Spike host: a Tauri app. The page is plain HTML with a text field; the
+//! Example app: a Tauri app. The page is plain HTML with a text field; the
 //! card is PollBear's own native panel, not part of the webview.
 //!
 //! Run it normally to see and click the card, or with `POLLBEAR_SELFTEST=1`

@@ -18,7 +18,7 @@ impl ApplicationHandler for App {
             return;
         }
         let attributes = Window::default_attributes()
-            .with_title("PollBear spike: winit baseline")
+            .with_title("PollBear example: winit baseline")
             .with_inner_size(LogicalSize::new(760.0, 520.0));
         self.window = Some(
             event_loop

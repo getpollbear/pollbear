@@ -1,4 +1,4 @@
-//! Spike host: an egui app (eframe), with a text field to type in while the
+//! Example app: an egui app (eframe), with a text field to type in while the
 //! card is up.
 //!
 //! Run it normally to see and click the card, or with `POLLBEAR_SELFTEST=1`
@@ -70,7 +70,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "PollBear spike: egui",
+        "PollBear example: egui",
         options,
         Box::new(|_cc| Ok(Box::new(App::default()))),
     )

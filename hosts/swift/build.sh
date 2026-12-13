@@ -1,8 +1,9 @@
 #!/bin/sh
-# Build the SwiftUI spike host against PollBear's C interface, then run it.
+# Build the SwiftUI example app against PollBear's C interface, then run it.
 #
 #   ./build.sh            build and run
-#   ./build.sh selftest   build, run the scripted checks, and exit
+#   ./build.sh selftest   build, run the scripted checks (the longer script),
+#                         and exit
 #   ./build.sh rules      build, then check the rule functions of the C
 #                         interface over two runs
 #   ./build.sh build      build only
@@ -29,9 +30,10 @@ case "${1:-run}" in
         # prints, on standard error, every event its C callback is told
         # about. The checks click an answer and a score whether or not the
         # host has the keyboard, so both have to have come through C.
+        # The longer script, because the score is only picked there.
         log=$(mktemp)
         status=0
-        POLLBEAR_SELFTEST=1 "$here/build/host-swift" 2>"$log" || status=$?
+        POLLBEAR_SELFTEST=1 POLLBEAR_SELFTEST_FULL=1 "$here/build/host-swift" 2>"$log" || status=$?
         cat "$log" >&2
         for told in "answered survey=selftest .*choice index=" "answered survey=selftest-score .*score=7"; do
             if ! grep -q "c-event: $told" "$log"; then

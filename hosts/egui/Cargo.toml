@@ -1,6 +1,6 @@
 [package]
 name = "host-egui"
-description = "PollBear spike host: egui"
+description = "PollBear example app: egui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,4 +1,4 @@
-//! Spike host: a bare winit window with nothing drawn in it.
+//! Example app: a bare winit window with nothing drawn in it.
 //!
 //! Run it normally to see and click the card, or with `POLLBEAR_SELFTEST=1`
 //! to run the scripted checks and exit.
@@ -27,7 +27,7 @@ impl ApplicationHandler for App {
             return;
         }
         let attributes = Window::default_attributes()
-            .with_title("PollBear spike: winit")
+            .with_title("PollBear example: winit")
             .with_inner_size(LogicalSize::new(760.0, 520.0));
         let window = event_loop
             .create_window(attributes)
