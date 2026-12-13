@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: How do I use it?
+    url: https://pollbear.io/docs
+    about: The guides cover each toolkit, when to ask, sending answers, languages and screen readers.
+  - name: A security problem
+    url: https://github.com/beb050123/pollbear/security/advisories/new
+    about: Please report it privately, not in an issue.

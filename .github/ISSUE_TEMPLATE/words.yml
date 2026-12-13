@@ -1,0 +1,45 @@
+name: A word is wrong in my language
+description: The card's own five words come in 28 languages, and no native speaker has checked them.
+title: "Words: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The question on a card is written by the app. The card itself supplies five words:
+
+        - **Survey**: what a screen reader calls the card.
+        - **Close**: what a screen reader calls the button that closes it.
+        - **Skip**: the button that leaves a follow-up unanswered.
+        - **Send**: the button that sends what was typed into a follow-up.
+        - **Thanks**: what the card says once it has an answer.
+
+        They should be the words your language's own apps use for these things. A language that is missing can be asked for here too, as long as it is written left to right.
+  - type: input
+    id: language
+    attributes:
+      label: Which language?
+      placeholder: "German (de)"
+    validations:
+      required: true
+  - type: textarea
+    id: now
+    attributes:
+      label: What the card says now
+      description: The word or words that are wrong. For a language that is missing, leave this empty.
+  - type: textarea
+    id: better
+    attributes:
+      label: What it should say
+      description: "And, in a line, why: too formal, means something else, not what apps use."
+    validations:
+      required: true
+  - type: dropdown
+    id: speaker
+    attributes:
+      label: Is it your first language?
+      options:
+        - "Yes"
+        - No, but I speak it well
+        - "No"
+    validations:
+      required: true

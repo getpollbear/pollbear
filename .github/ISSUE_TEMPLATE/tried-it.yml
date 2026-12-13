@@ -1,0 +1,51 @@
+name: I tried it where nobody has yet
+description: At a Windows desktop, on a high-DPI screen, across several monitors, or with a screen reader. Good news counts as much as bad.
+title: "Tried it: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The README lists what nobody has tried yet. A report from a real desk fills one of those in, whether everything worked or not.
+  - type: dropdown
+    id: tried
+    attributes:
+      label: What did you try?
+      multiple: true
+      options:
+        - A Windows desktop
+        - A high-DPI screen
+        - Several monitors
+        - VoiceOver
+        - Narrator
+        - NVDA
+        - JAWS
+        - Something else
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System, and the screen reader's version if you used one
+      placeholder: "Windows 11 24H2 with NVDA 2025.1, two monitors at 150% and 100%"
+    validations:
+      required: true
+  - type: dropdown
+    id: app
+    attributes:
+      label: In which app?
+      options:
+        - One of the example apps in hosts/
+        - An app of my own
+    validations:
+      required: true
+  - type: textarea
+    id: worked
+    attributes:
+      label: What worked
+    validations:
+      required: true
+  - type: textarea
+    id: wrong
+    attributes:
+      label: What did not work, or felt wrong
+      description: A picture or a short recording says a lot here.

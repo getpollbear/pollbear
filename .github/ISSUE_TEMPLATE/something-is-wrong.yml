@@ -1,0 +1,67 @@
+name: Something is wrong
+description: The card misbehaves or looks wrong, or PollBear does not build or run.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for taking the time. A security problem does not belong here: please report it privately, as SECURITY.md describes.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: A picture of the card helps when it is about how the card looks or where it sits.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen
+      description: The fewest steps you can find. The survey you show and the lines that attach PollBear to your window are ideal.
+    validations:
+      required: true
+  - type: dropdown
+    id: use
+    attributes:
+      label: How do you use PollBear?
+      options:
+        - Rust, with winit
+        - Rust, with egui (eframe)
+        - Rust, with iced
+        - Rust, with Tauri
+        - Rust, with another toolkit
+        - Swift, with the Swift package
+        - C or C++, with the C interface
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: PollBear version or commit
+      placeholder: "0.1.0, or the first characters of the commit"
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System and version
+      placeholder: "macOS 15.2 on Apple Silicon, or Windows 11 24H2"
+    validations:
+      required: true
+  - type: input
+    id: screens
+    attributes:
+      label: Screens
+      description: How many and at what scale, if the trouble is about where the card sits or how it looks.
+      placeholder: "Two monitors, at 150% and 100%"
+  - type: dropdown
+    id: example
+    attributes:
+      label: Does it also happen in one of the example apps in hosts/?
+      description: This says whether the trouble is in PollBear, or in how PollBear meets your app.
+      options:
+        - "Yes"
+        - "No"
+        - I have not tried
+    validations:
+      required: true

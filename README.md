@@ -123,6 +123,16 @@ The winit and SwiftUI apps ask a follow-up if you pick "Bad": click into its
 box, type, and press Return. The winit app also has a rule in it: once the
 first card is gone, click the window. The third click asks for a score.
 
+## Helping
+
+The most useful help needs no code: trying the card at a Windows desktop,
+listening to it with a screen reader, or reading its words in your own
+language. [CONTRIBUTING.md](CONTRIBUTING.md) says how, and what a change to
+the code has to keep true.
+
+A security problem is reported privately. [SECURITY.md](SECURITY.md) says
+how.
+
 ## Licence
 
 PollBear is yours to use under either of
