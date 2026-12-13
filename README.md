@@ -130,6 +130,10 @@ PollBear is yours to use under either of
 
 whichever you prefer. Both let you ship it in an app of any kind.
 
+An app that ships PollBear also carries the few libraries PollBear is built
+with. [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) is their notice, ready
+to go wherever your app lists its acknowledgements.
+
 Unless you say otherwise, anything you intentionally submit to be included
 in PollBear, as defined in the Apache-2.0 licence, is licensed as above,
 with no further terms or conditions.

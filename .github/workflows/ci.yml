@@ -47,6 +47,13 @@ jobs:
           rustup toolchain install "$oldest" --profile minimal
           cargo "+$oldest" check --locked -p pollbear --features http,selftest
 
+      # An app that ships PollBear has to carry the notices of the libraries
+      # PollBear is built with. THIRD-PARTY-NOTICES.md lists them, and this
+      # fails when the list and what is really linked have drifted apart.
+      - name: The notices name what the library is built with
+        shell: bash
+        run: tools/check-notices.sh
+
       # The library twice: as an app would build it, and with everything
       # compiled in. The second run sends real requests through the system's
       # networking to a server on the loopback address, which is the only

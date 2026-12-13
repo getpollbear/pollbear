@@ -21,8 +21,9 @@ fi
 
 mkdir -p "$dest"
 rsync -a --delete --exclude .build --exclude .swiftpm "$here/PollBearKit/" "$dest/"
-# The copy leaves the repository, so the licence goes with it.
-cp "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$dest/"
+# The copy leaves the repository, so the licence goes with it, and so do
+# the notices of what the library is built with.
+cp "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$root/THIRD-PARTY-NOTICES.md" "$dest/"
 
 commit=$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo "unknown")
 changed=$(git -C "$root" status --porcelain 2>/dev/null | grep -vc '^??' || true)
