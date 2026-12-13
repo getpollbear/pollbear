@@ -45,7 +45,7 @@ bear.show(Survey::choice(
 ```
 
 Where `window` comes from differs by toolkit.
-[Getting started](docs/getting-started.md) has the few lines for winit, egui,
+[Getting started](https://pollbear.io/docs/getting-started) has the few lines for winit, egui,
 iced, Tauri, SwiftUI and C, with what catches people out in each.
 
 ## What it can ask
@@ -63,16 +63,18 @@ Survey::score("recommend", "How likely are you to recommend Editor?", 0, 10)
 
 ## Guides
 
+The guides live on the website, at [pollbear.io/docs](https://pollbear.io/docs).
+
 | Guide | What is in it |
 |---|---|
-| [Getting started](docs/getting-started.md) | Adding PollBear and attaching it to a window in each toolkit |
-| [What it can ask](docs/questions.md) | Choices, scores, typed follow-ups, and hearing the answer |
-| [Letting it pick the moment](docs/when-to-ask.md) | Rules, the limits that hold for every survey, quiet, and why a card did not appear |
-| [Sending answers somewhere](docs/answers.md) | Your own Supabase table or a webhook, what is sent, and queries to read it back |
-| [In another language](docs/languages.md) | The card's own words in 28 languages, or in words of yours |
-| [With a screen reader](docs/screen-readers.md) | What is read, pressed and typed with VoiceOver, Narrator, NVDA and JAWS |
-| [From Swift, and from C](docs/swift.md) | The Swift package, finding your window in SwiftUI, and the C header |
-| [How it works, and how it is checked](docs/how-it-works.md) | The native panels, the scripted checks, and what is in the repository |
+| [Getting started](https://pollbear.io/docs/getting-started) | Adding PollBear and attaching it to a window in each toolkit |
+| [What it can ask](https://pollbear.io/docs/questions) | Choices, scores, typed follow-ups, and hearing the answer |
+| [Letting it pick the moment](https://pollbear.io/docs/when-to-ask) | Rules, the limits that hold for every survey, quiet, and why a card did not appear |
+| [Sending answers somewhere](https://pollbear.io/docs/answers) | Your own Supabase table or a webhook, what is sent, and queries to read it back |
+| [In another language](https://pollbear.io/docs/languages) | The card's own words in 28 languages, or in words of yours |
+| [With a screen reader](https://pollbear.io/docs/screen-readers) | What is read, pressed and typed with VoiceOver, Narrator, NVDA and JAWS |
+| [From Swift, and from C](https://pollbear.io/docs/swift) | The Swift package, finding your window in SwiftUI, and the C header |
+| [How it works, and how it is checked](https://pollbear.io/docs/how-it-works) | The native panels, the scripted checks, and what is in the repository |
 
 ## Where it stands
 
@@ -88,7 +90,7 @@ Survey::score("recommend", "How likely are you to recommend Editor?", 0, 10)
 
 "Passes" means a script of 75 checks on macOS and 71 on Windows, run inside
 each of these apps against a real window.
-[How it is checked](docs/how-it-works.md#how-it-is-checked) says what they
+[How it is checked](https://pollbear.io/docs/how-it-works#how-it-is-checked) says what they
 cover.
 
 What has not been done yet:
