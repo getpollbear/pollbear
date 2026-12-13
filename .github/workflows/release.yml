@@ -1,0 +1,85 @@
+name: Release
+
+# Makes the release that the Swift package downloads its library from. It
+# only ever runs when someone starts it by hand (Actions tab, "Run
+# workflow"), with the version to release. See docs/releasing.md for the
+# whole of what a release takes.
+#
+# What it does, on a Mac that GitHub lends:
+#
+# 1. Builds PollBear's library for both kinds of Mac and packs it.
+# 2. Writes that file's address and checksum into Package.swift.
+# 3. Runs the Swift package's own tests against the library it just built.
+# 4. Commits Package.swift, tags the commit v<version>, and pushes both.
+# 5. Drafts a release for that tag with the file attached.
+#
+# The release is left as a draft. Nothing can be downloaded, and adding
+# PollBear to an app by this repository's address does not work, until
+# someone publishes the draft.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The version to release. It must be the one in Cargo.toml, for example 0.1.0"
+        required: true
+        type: string
+
+# To push the commit and the tag, and to draft the release.
+permissions:
+  contents: write
+
+# Two releases at once would both try to move the branch.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  swift-library:
+    name: The library for the Swift package
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      # Never put straight into a command: it is typed in by a person.
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          rustup update stable && rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      # Refuses a version that is not the one in Cargo.toml.
+      - name: Build the library and point the Swift package at it
+        run: swift/package-release.sh "$VERSION"
+
+      # With a library built here, the package uses it and not the address
+      # just written, so this tests exactly the file about to be released.
+      - name: The Swift package's own tests, against that library
+        run: swift test
+
+      - name: Commit, tag and push
+        run: |
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "there is already a tag v$VERSION" >&2
+            exit 1
+          fi
+          # In the name of whoever made the last commit, so that the history
+          # keeps one author.
+          git config user.name "$(git log -1 --format=%an)"
+          git config user.email "$(git log -1 --format=%ae)"
+          git add Package.swift
+          git commit -m "Point the Swift package at the library built for $VERSION"
+          git tag "v$VERSION"
+          git push origin "HEAD:$GITHUB_REF_NAME" "v$VERSION"
+
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" --draft --verify-tag \
+            --title "PollBear $VERSION" \
+            --notes-file target/swift-release/notes.md \
+            target/swift-release/PollBearFFI.xcframework.zip \
+            LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md

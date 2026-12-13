@@ -5,4 +5,7 @@
 /swift/PollBearKit/PollBearFFI.xcframework
 /swift/PollBearKit/.build
 /swift/PollBearKit/.swiftpm
+# The same, for the package at the top of the repository.
+/.build
+/.swiftpm
 .DS_Store

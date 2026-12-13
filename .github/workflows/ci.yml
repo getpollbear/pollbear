@@ -179,3 +179,6 @@ jobs:
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           swift/build-xcframework.sh
           swift test --package-path swift/PollBearKit
+          # And through the Package.swift at the top of the repository, which
+          # is the one an app adding PollBear by address gets.
+          swift test
