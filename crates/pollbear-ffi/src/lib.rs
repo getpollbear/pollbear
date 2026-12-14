@@ -860,6 +860,36 @@ fn send_with(panel: &PollBearPanel, builder: pollbear::http::Builder) -> bool {
     }
 }
 
+/// The headers to add to a webhook's requests: each name with the value at
+/// the same place in the other array. `None` if a name or a value is
+/// missing. A header that was quietly left out would not be noticed until
+/// the server refused every row, and a refused row is dropped.
+///
+/// # Safety
+/// `names` and `values` must each be null or hold `count` entries, each null
+/// or NUL-terminated.
+#[cfg(feature = "http")]
+unsafe fn headers_from(
+    names: *const *const c_char,
+    values: *const *const c_char,
+    count: usize,
+) -> Option<Vec<(String, String)>> {
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    if names.is_null() || values.is_null() {
+        return None;
+    }
+    (0..count)
+        .map(|i| {
+            // SAFETY: per this function's contract.
+            let (name, value) =
+                unsafe { (string_from(*names.add(i)), string_from(*values.add(i))) };
+            name.zip(value)
+        })
+        .collect()
+}
+
 /// Send a row to a table in a Supabase project each time a card is shown,
 /// answered or dismissed. The table must exist first: see
 /// `supabase/setup.sql`. Rows are queued on disk and sent in the
@@ -915,6 +945,56 @@ pub unsafe extern "C" fn pollbear_send_to_webhook(
             return false;
         };
         send_with(panel, pollbear::http::webhook(url))
+    })
+}
+
+/// Send the same rows as a JSON `POST` to `url`, with headers of your own
+/// added to every request: a key the server asks for, say. Queued and
+/// retried like `pollbear_send_to_webhook`. Call `pollbear_set_app` first.
+///
+/// `header_names` and `header_values` each hold `header_count` strings, and
+/// a name goes with the value at the same place. They are copied before
+/// this returns.
+///
+/// A header is part of where the rows go, as the URL is. Rows that could
+/// not be sent wait on disk for a later run that sends to the same place,
+/// so give a header the same value every time the app runs.
+///
+/// Returns false if the queue could not be set up. Also returns false, and
+/// sends nothing, if `header_count` is not zero and either array, or a
+/// string in one, is null.
+///
+/// # Safety
+/// `panel` must be null or come from an attach function and not be freed.
+/// `url` must be null or NUL-terminated UTF-8. `header_names` and
+/// `header_values` must each be null or hold `header_count` entries, each
+/// null or NUL-terminated UTF-8.
+#[cfg(feature = "http")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pollbear_send_to_webhook_with_headers(
+    panel: *mut PollBearPanel,
+    url: *const c_char,
+    header_names: *const *const c_char,
+    header_values: *const *const c_char,
+    header_count: usize,
+) -> bool {
+    guard(false, || {
+        // SAFETY: per this function's contract.
+        let Some(panel) = (unsafe { panel.as_ref() }) else {
+            return false;
+        };
+        // SAFETY: per this function's contract.
+        let (Some(url), Some(headers)) = (unsafe { string_from(url) }, unsafe {
+            headers_from(header_names, header_values, header_count)
+        }) else {
+            return false;
+        };
+        let builder = headers
+            .into_iter()
+            .fold(pollbear::http::webhook(url), |builder, (name, value)| {
+                builder.header(name, value)
+            });
+        send_with(panel, builder)
     })
 }
 
@@ -1417,6 +1497,69 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "http")]
+    #[test]
+    fn a_header_is_a_name_and_the_value_at_the_same_place() {
+        let (key, source) = (c("X-PollBear-Key"), c("X-Source"));
+        let (secret, app) = (c("pb_123"), c("editor \u{1f43b}"));
+        let names = [key.as_ptr(), source.as_ptr()];
+        let values = [secret.as_ptr(), app.as_ptr()];
+        // SAFETY: both arrays hold two live C strings.
+        let headers = unsafe { headers_from(names.as_ptr(), values.as_ptr(), names.len()) };
+        // They stay in the order they were given in.
+        assert_eq!(
+            headers,
+            Some(vec![
+                ("X-PollBear-Key".to_owned(), "pb_123".to_owned()),
+                ("X-Source".to_owned(), "editor \u{1f43b}".to_owned()),
+            ])
+        );
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn a_webhook_may_have_no_headers() {
+        let text = c("x");
+        let one = [text.as_ptr()];
+        // SAFETY: with a count of zero neither array is read.
+        unsafe {
+            assert_eq!(
+                headers_from(std::ptr::null(), std::ptr::null(), 0),
+                Some(Vec::new())
+            );
+            assert_eq!(
+                headers_from(one.as_ptr(), std::ptr::null(), 0),
+                Some(Vec::new())
+            );
+        }
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn a_header_with_its_name_or_its_value_missing_is_refused() {
+        let text = c("x");
+        let whole = [text.as_ptr(), text.as_ptr()];
+        let gap = [text.as_ptr(), std::ptr::null()];
+        // SAFETY: every array is null or holds two entries, each null or a
+        // live C string.
+        unsafe {
+            // A count with an array missing is refused, not read.
+            assert_eq!(headers_from(std::ptr::null(), whole.as_ptr(), 2), None);
+            assert_eq!(headers_from(whole.as_ptr(), std::ptr::null(), 2), None);
+            assert_eq!(headers_from(std::ptr::null(), std::ptr::null(), 2), None);
+            // One string missing takes the rest with it: unlike an answer
+            // on a card, a header cannot be left out and the rest sent.
+            assert_eq!(headers_from(gap.as_ptr(), whole.as_ptr(), 2), None);
+            assert_eq!(headers_from(whole.as_ptr(), gap.as_ptr(), 2), None);
+            // The count says how far to read, so the same arrays are fine
+            // up to the gap.
+            assert_eq!(
+                headers_from(gap.as_ptr(), gap.as_ptr(), 1),
+                Some(vec![("x".to_owned(), "x".to_owned())])
+            );
+        }
+    }
+
     #[test]
     fn null_panels_are_ignored_everywhere() {
         let text = c("x");
@@ -1450,6 +1593,31 @@ mod tests {
             assert!(!pollbear_is_visible(null));
             pollbear_hide(null);
             pollbear_free(null);
+        }
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn nothing_is_sent_without_a_panel() {
+        let text = c("x");
+        let null = std::ptr::null_mut();
+        let headers = [text.as_ptr()];
+        // SAFETY: a null panel is allowed by every function's contract, and
+        // the rest are live C strings.
+        unsafe {
+            assert!(!pollbear_send_to_supabase(
+                null,
+                text.as_ptr(),
+                text.as_ptr()
+            ));
+            assert!(!pollbear_send_to_webhook(null, text.as_ptr()));
+            assert!(!pollbear_send_to_webhook_with_headers(
+                null,
+                text.as_ptr(),
+                headers.as_ptr(),
+                headers.as_ptr(),
+                headers.len()
+            ));
         }
     }
 

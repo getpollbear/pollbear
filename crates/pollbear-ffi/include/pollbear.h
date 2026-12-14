@@ -237,6 +237,21 @@ bool pollbear_send_to_supabase(PollBearPanel *panel,
 /* The same, as a JSON POST to any URL. */
 bool pollbear_send_to_webhook(PollBearPanel *panel, const char *url);
 
+/* The same JSON POST, with headers of your own added to every request: a key
+ * the server asks for, say. header_names and header_values each hold
+ * header_count strings, and a name goes with the value at the same place.
+ * This also returns false, and sends nothing, if header_count is not zero
+ * and either array, or a string in one, is NULL.
+ *
+ * A header is part of where the rows go, as the URL is. Rows that could not
+ * be sent wait on disk for a later run that sends to the same place, so give
+ * a header the same value every time the app runs. */
+bool pollbear_send_to_webhook_with_headers(PollBearPanel *panel,
+                                           const char *url,
+                                           const char *const *header_names,
+                                           const char *const *header_values,
+                                           size_t header_count);
+
 /* ------------------------------------------------------------------------ */
 
 /* Take the card away. */

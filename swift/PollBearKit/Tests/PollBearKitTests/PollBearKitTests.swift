@@ -1,7 +1,9 @@
 import AppKit
 import XCTest
 
-import PollBearKit
+// Testable for one thing only: the order headers are handed to C in, which
+// nothing outside the wrapper can see.
+@testable import PollBearKit
 
 /// These drive the real library through the Swift wrapper, against a real
 /// window. What is checked here is that Swift's strings, rules, closures and
@@ -97,6 +99,16 @@ final class PollBearKitTests: XCTestCase {
         XCTAssertTrue(bear.setApp(id: "io.pollbear.kit.tests", version: "0", storageDirectory: notes))
         bear.setGap(0)
         return bear
+    }
+
+    /// The first request `server` is sent, waited for as an app would: with
+    /// the main run loop turning.
+    private func firstRequest(to server: Server, within seconds: TimeInterval = 10) -> Server.Request? {
+        let deadline = Date().addingTimeInterval(seconds)
+        while server.requests.isEmpty, Date() < deadline {
+            spin(0.05)
+        }
+        return server.requests.first
     }
 
     func testACardShownByHandGoesUpAndIsReportedAfterTheCall() throws {
@@ -429,6 +441,53 @@ final class PollBearKitTests: XCTestCase {
         XCTAssertTrue(bear.sendToWebhook("http://127.0.0.1:9/pollbear"))
     }
 
+    func testAWebhookGetsTheHeadersItWasGiven() throws {
+        let server = try Server()
+        defer { server.stop() }
+        let bear = try makeBear()
+        XCTAssertTrue(
+            bear.sendToWebhook(
+                "http://127.0.0.1:\(server.port)/answers",
+                headers: ["X-PollBear-Key": "pb_tests_only", "X-Source": "PollBearKit tests"]))
+
+        // A card going up is the first thing a webhook is told.
+        bear.show(survey("sent-with-headers"))
+        let request = try XCTUnwrap(firstRequest(to: server), "nothing reached the server")
+        XCTAssertEqual(request.headers["x-pollbear-key"], "pb_tests_only")
+        XCTAssertEqual(request.headers["x-source"], "PollBearKit tests")
+        XCTAssertEqual(request.headers["content-type"], "application/json")
+        let row = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        XCTAssertEqual(row["survey_id"] as? String, "sent-with-headers")
+        XCTAssertEqual(row["outcome"] as? String, "shown")
+    }
+
+    func testAWebhookWithNoHeadersGetsItsRowsAsBefore() throws {
+        let server = try Server()
+        defer { server.stop() }
+        let bear = try makeBear()
+        XCTAssertTrue(bear.sendToWebhook("http://127.0.0.1:\(server.port)/answers"))
+
+        bear.show(survey("sent-plain"))
+        let request = try XCTUnwrap(firstRequest(to: server), "nothing reached the server")
+        XCTAssertNil(request.headers["x-pollbear-key"])
+        XCTAssertEqual(request.headers["content-type"], "application/json")
+        let row = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        XCTAssertEqual(row["survey_id"] as? String, "sent-plain")
+    }
+
+    func testHeadersAreHandedOnInTheSameOrderEveryRun() {
+        // A dictionary gives these back in a different order each time the
+        // tests run. By name, capitals first, is the order every time.
+        let headers = [
+            "X-PollBear-Key": "key", "Authorization": "token", "x-source": "small", "X-Source": "capital",
+            "Accept": "anything",
+        ]
+        let handedOn = PollBear.inOrder(headers)
+        XCTAssertEqual(handedOn.map(\.name), ["Accept", "Authorization", "X-PollBear-Key", "X-Source", "x-source"])
+        XCTAssertEqual(handedOn.map(\.value), ["anything", "token", "key", "capital", "small"])
+        XCTAssertTrue(PollBear.inOrder([:]).isEmpty)
+    }
+
     func testAFolderThatCannotBeUsedIsReported() throws {
         let bear = try XCTUnwrap(PollBear(window: window))
         let file = notes.appendingPathExtension("txt")
@@ -467,5 +526,120 @@ final class PollBearKitTests: XCTestCase {
         // that happens, and at most the one showing is reported.
         spin(0.4)
         XCTAssertLessThanOrEqual(events, 1)
+    }
+}
+
+/// A small HTTP server on the loopback address. It keeps each request it is
+/// sent and answers 200, so that a test can see what a webhook really got.
+private final class Server: @unchecked Sendable {
+    struct Request {
+        /// The headers, with their names in lower case.
+        var headers: [String: String]
+        var body: Data
+    }
+
+    let port: UInt16
+    private let listener: Int32
+    private let lock = NSLock()
+    private var received: [Request] = []
+    private var stopped = false
+
+    init() throws {
+        let listener = socket(AF_INET, SOCK_STREAM, 0)
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        // The loopback address only, on whichever port is free.
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let listening = withUnsafeMutablePointer(to: &address) { address in
+            address.withMemoryRebound(to: sockaddr.self, capacity: 1) { address in
+                bind(listener, address, size) == 0 && listen(listener, 4) == 0
+                    && getsockname(listener, address, &size) == 0
+            }
+        }
+        guard listening else {
+            let reason = POSIXErrorCode(rawValue: errno) ?? .EIO
+            close(listener)
+            throw POSIXError(reason)
+        }
+        self.listener = listener
+        port = UInt16(bigEndian: address.sin_port)
+        Thread.detachNewThread { self.serve() }
+    }
+
+    /// Stop listening. The port is let go of a moment later.
+    func stop() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+    }
+
+    var requests: [Request] {
+        lock.lock()
+        defer { lock.unlock() }
+        return received
+    }
+
+    private func serve() {
+        defer { close(listener) }
+        while true {
+            lock.lock()
+            let stopped = self.stopped
+            lock.unlock()
+            if stopped { return }
+            // Look up now and then, so that being stopped is noticed.
+            var waiting = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
+            guard poll(&waiting, 1, 50) > 0 else { continue }
+            let connection = accept(listener, nil, nil)
+            guard connection >= 0 else { continue }
+            if let request = Self.read(from: connection) {
+                lock.lock()
+                received.append(request)
+                lock.unlock()
+            }
+            close(connection)
+        }
+    }
+
+    /// Read one request and answer it.
+    private static func read(from connection: Int32) -> Request? {
+        // Never wait for long on a sender that has gone quiet, and never be
+        // stopped by one that has gone away.
+        var patience = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(connection, SOL_SOCKET, SO_RCVTIMEO, &patience, socklen_t(MemoryLayout<timeval>.size))
+        var on: Int32 = 1
+        setsockopt(connection, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+
+        var data = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        func readMore() -> Bool {
+            let count = recv(connection, &chunk, chunk.count, 0)
+            if count > 0 { data.append(contentsOf: chunk[..<count]) }
+            return count > 0
+        }
+
+        // The head ends at the first empty line.
+        var found: Range<Data.Index>?
+        while found == nil {
+            guard readMore() else { return nil }
+            found = data.range(of: Data("\r\n\r\n".utf8))
+        }
+        guard let end = found else { return nil }
+        var headers: [String: String] = [:]
+        let head = String(decoding: data[..<end.lowerBound], as: UTF8.self)
+        for line in head.components(separatedBy: "\r\n").dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            headers[line[..<colon].lowercased()] = value
+        }
+        let length = Int(headers["content-length"] ?? "") ?? 0
+        while data.count - end.upperBound < length {
+            guard readMore() else { break }
+        }
+
+        let reply = Array("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+        _ = send(connection, reply, reply.count, 0)
+        return Request(headers: headers, body: data.subdata(in: end.upperBound..<data.count))
     }
 }

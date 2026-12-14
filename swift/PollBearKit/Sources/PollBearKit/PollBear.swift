@@ -430,9 +430,32 @@ public final class PollBear: @unchecked Sendable {
     }
 
     /// Send the same rows as a JSON `POST` to any URL.
+    ///
+    /// - Parameters:
+    ///   - url: Where to send them.
+    ///   - headers: Added to every request: a key the server asks for, say.
+    ///     A header is part of where the rows go, as the URL is. Rows that
+    ///     could not be sent wait on disk for a later run that sends to the
+    ///     same place, so give a header the same value every time the app
+    ///     runs.
+    /// - Returns: False if the queue could not be set up.
     @discardableResult
-    public func sendToWebhook(_ url: String) -> Bool {
-        pollbear_send_to_webhook(panel, url)
+    public func sendToWebhook(_ url: String, headers: [String: String] = [:]) -> Bool {
+        let headers = Self.inOrder(headers)
+        return Self.withCStrings(headers.map(\.name)) { names, count in
+            Self.withCStrings(headers.map(\.value)) { values, _ in
+                pollbear_send_to_webhook_with_headers(panel, url, names, values, count)
+            }
+        }
+    }
+
+    /// `headers` in an order that is the same on every run: by name.
+    ///
+    /// A dictionary hands its entries out in an order that changes from one
+    /// run of the app to the next. The headers are part of where the rows
+    /// go, so they are handed on the same way every time.
+    static func inOrder(_ headers: [String: String]) -> [(name: String, value: String)] {
+        headers.sorted { $0.key < $1.key }.map { (name: $0.key, value: $0.value) }
     }
 
     /// A span of time as a whole number, with anything that is not a
