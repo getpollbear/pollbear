@@ -22,6 +22,10 @@
 //! Each row carries a random id chosen in the app, so a row that is sent
 //! twice is stored once. The only thing identifying the sender is a random
 //! install id, made the first time the app runs and tied to nothing else.
+//!
+//! An app can send to more than one place: add a sink for each. Every place
+//! has a queue of its own, so each gets every row once whatever happens at
+//! the others. Rows for a place that is down wait for that place alone.
 
 mod outbox;
 mod record;
@@ -54,7 +58,7 @@ use std::time::{Duration, Instant, SystemTime};
 use std::{fmt, fs, io, thread};
 
 pub use outbox::DeliveryError;
-use outbox::{Endpoint, ErrorCallback, Outbox, Pass, backoff};
+use outbox::{Endpoint, ErrorCallback, Outbox, Pass, backoff, queue_name};
 use transport::Transport;
 
 use crate::App;
@@ -123,6 +127,11 @@ impl Builder {
     }
 
     /// Add a header to every request, such as a shared secret for a webhook.
+    ///
+    /// The header becomes part of where this sink sends (see
+    /// [`Builder::start`]), so give it a value that stays the same from one
+    /// run to the next. Rows waiting under one value are not sent under
+    /// another.
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
         self
@@ -146,7 +155,10 @@ impl Builder {
 
     /// Open the queue and start the sending thread. Anything left unsent by
     /// an earlier run goes out first. The queue lives in the app's folder
-    /// (see [`App::storage_dir`]).
+    /// (see [`App::storage_dir`]), and belongs to the place this sink sends
+    /// to: its address, and any header added with [`Builder::header`].
+    /// Change either and rows still waiting for the old place are not sent
+    /// to the new one.
     pub fn start(self, app: &App) -> Result<HttpSink, StartError> {
         let endpoint = self.endpoint()?;
         let dir = app.dir().ok_or(StartError::NoStorageDir)?;
@@ -206,11 +218,16 @@ impl Builder {
                 format!("{}/rest/v1/{table}", project_url.trim_end_matches('/'))
             }
         };
+        // Named before our own headers go in, so the queue is not lost if a
+        // later version sends different ones. The Supabase key is one of
+        // ours: a new key for the same table keeps the queue.
+        let queue = queue_name(&url, &self.headers);
         headers.extend(self.headers.iter().cloned());
         Ok(Endpoint {
             url,
             headers,
             timeout: self.timeout,
+            queue,
         })
     }
 }
@@ -270,7 +287,9 @@ impl Sink for HttpSink {
 /// while the server cannot be reached. It ends when the sink is dropped;
 /// whatever is still queued stays on disk for the next run.
 fn run(mut outbox: Outbox, incoming: Receiver<Queued>, retry_base: Duration, retry_cap: Duration) {
-    outbox.trim(SystemTime::now());
+    let started = SystemTime::now();
+    outbox.sweep(started);
+    outbox.trim(started);
     let mut failures = 0u32;
     let mut not_before = Instant::now();
     loop {
@@ -412,6 +431,26 @@ mod tests {
                 thread::sleep(Duration::from_millis(20));
             }
         }
+
+        /// How many requests have arrived by now.
+        fn so_far(&self) -> usize {
+            self.received.lock().unwrap().len()
+        }
+
+        /// The ids of the rows that have arrived, each named once however
+        /// many times it came.
+        fn row_ids(&self) -> Vec<String> {
+            let mut ids: Vec<String> = self
+                .received
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|request| field(&request.body, "id").map(str::to_owned))
+                .collect();
+            ids.sort();
+            ids.dedup();
+            ids
+        }
     }
 
     impl Drop for Server {
@@ -500,15 +539,30 @@ mod tests {
         }
     }
 
-    /// Wait for the queue folder to empty, so a later sink on the same
-    /// folder does not find an answer that is already on its way.
+    /// How many rows are waiting on disk, in all of the app's queues.
+    fn queued(scratch: &Scratch) -> usize {
+        let Ok(queues) = fs::read_dir(scratch.0.join("outbox")) else {
+            return 0;
+        };
+        queues
+            .filter_map(Result::ok)
+            .filter_map(|queue| fs::read_dir(queue.path()).ok())
+            .map(Iterator::count)
+            .sum()
+    }
+
+    /// Wait for the queues to empty, so a later sink for the same place
+    /// does not find an answer that is already on its way.
     fn wait_until_drained(scratch: &Scratch) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while fs::read_dir(scratch.0.join("outbox")).unwrap().count() > 0
-            && Instant::now() < deadline
-        {
+        while queued(scratch) > 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Long enough for a row sent where it should not go to have arrived.
+    fn settle() {
+        thread::sleep(Duration::from_millis(300));
     }
 
     #[test]
@@ -598,8 +652,7 @@ mod tests {
             "expected an unreachable error first, got {:?}",
             errors.lock().unwrap()
         );
-        let queued = fs::read_dir(scratch.0.join("outbox")).unwrap().count();
-        assert_eq!(queued, 1, "the answer should be waiting on disk");
+        assert_eq!(queued(&scratch), 1, "the answer should be waiting on disk");
 
         // The network comes back.
         let server = Server::on(
@@ -612,7 +665,7 @@ mod tests {
 
         // And once it has arrived it is gone from the queue.
         wait_until_drained(&scratch);
-        assert_eq!(fs::read_dir(scratch.0.join("outbox")).unwrap().count(), 0);
+        assert_eq!(queued(&scratch), 0);
     }
 
     #[test]
@@ -683,5 +736,126 @@ mod tests {
             .table("responses?select=*")
             .start(&app(&scratch));
         assert!(matches!(result, Err(StartError::InvalidTable(_))));
+    }
+
+    // An app may send to more than one place, such as a table of its own
+    // and a hosted dashboard. The three tests below are about that.
+
+    #[test]
+    fn two_places_each_get_each_answer_once() {
+        // More than once, because what went wrong here before depended on
+        // which sending thread got to a row first.
+        for round in 0..3 {
+            let first = Server::start(201);
+            let second = Server::start(201);
+            let scratch = Scratch::new(&format!("two-places-{round}"));
+            let app = app(&scratch);
+            let mut to_first = quick(webhook(first.url("/first"))).start(&app).unwrap();
+            let mut to_second = quick(webhook(second.url("/second"))).start(&app).unwrap();
+
+            // What PollBear does with one answer: tell every sink.
+            let event = answer("export-quality", 2, "Good");
+            to_first.event(&event);
+            to_second.event(&event);
+
+            first.wait_for(1);
+            second.wait_for(1);
+            wait_until_drained(&scratch);
+            settle();
+            assert_eq!(
+                (first.so_far(), second.so_far()),
+                (1, 1),
+                "each place should get the answer once (round {round})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_place_that_refuses_rows_takes_none_meant_for_another() {
+        let accepting = Server::start(201);
+        // What a hosted service answers when the account behind the key is
+        // not one it takes rows from. PollBear drops a row answered so.
+        let refusing = Server::start(402);
+        let scratch = Scratch::new("refusing");
+        let app = app(&scratch);
+        let mut to_accepting = quick(webhook(accepting.url("/accepting")))
+            .start(&app)
+            .unwrap();
+        let mut to_refusing = quick(webhook(refusing.url("/refusing")))
+            .start(&app)
+            .unwrap();
+
+        let event = answer("export-quality", 0, "Bad");
+        to_accepting.event(&event);
+        to_refusing.event(&event);
+
+        accepting.wait_for(1);
+        refusing.wait_for(1);
+        wait_until_drained(&scratch);
+        settle();
+        assert_eq!(accepting.so_far(), 1, "the other place still gets its row");
+        assert_eq!(
+            refusing.so_far(),
+            1,
+            "and the refused row is not sent again"
+        );
+        assert_ne!(
+            accepting.row_ids(),
+            refusing.row_ids(),
+            "each place was sent its own row"
+        );
+    }
+
+    #[test]
+    fn rows_waiting_for_a_place_that_is_down_go_nowhere_else() {
+        let up = Server::start(201);
+        // Reserve a port, then close it: connections are refused.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let down = format!("http://127.0.0.1:{port}/down");
+        let scratch = Scratch::new("one-down");
+
+        // First run. One place takes its row; the other cannot be reached.
+        let failed = Arc::new(AtomicBool::new(false));
+        let flag = failed.clone();
+        let mut to_up = quick(webhook(up.url("/up"))).start(&app(&scratch)).unwrap();
+        let mut to_down = quick(webhook(down.clone()))
+            .on_error(move |_| flag.store(true, Ordering::SeqCst))
+            .start(&app(&scratch))
+            .unwrap();
+        let event = answer("export-quality", 1, "Fine");
+        to_up.event(&event);
+        to_down.event(&event);
+
+        up.wait_for(1);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !failed.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        settle();
+        assert_eq!(up.so_far(), 1, "the place that is up gets its own row only");
+        assert_eq!(queued(&scratch), 1, "the other row is still waiting");
+
+        // The app quits. When it starts again the second place is back.
+        drop(to_up);
+        drop(to_down);
+        let back = Server::on(
+            TcpListener::bind(("127.0.0.1", port)).expect("reuse the reserved port"),
+            201,
+        );
+        let _to_up = quick(webhook(up.url("/up"))).start(&app(&scratch)).unwrap();
+        let _to_down = quick(webhook(down)).start(&app(&scratch)).unwrap();
+
+        let received = back.wait_for(1);
+        assert!(!received.is_empty(), "the row that waited should arrive");
+        assert_eq!(field(&received[0].body, "choice_label"), Some("Fine"));
+        wait_until_drained(&scratch);
+        settle();
+        // By id, because the sink that was shut down may have been sending
+        // the row as the new one started, and a row sent twice is one row.
+        assert_eq!(back.row_ids().len(), 1, "one row, where it was meant to go");
+        assert_eq!(up.row_ids().len(), 1, "and nothing more at the first place");
+        assert_ne!(up.row_ids(), back.row_ids());
     }
 }

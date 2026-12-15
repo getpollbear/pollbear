@@ -4,6 +4,10 @@
 //! send it and deleted only once the server has it (or has refused it for
 //! good), so an answer given offline, or just before the app quits, goes out
 //! the next time there is a connection.
+//!
+//! Each place answers are sent to has a queue of its own, a folder inside
+//! `outbox` in the app's folder, so an app that sends to two places never
+//! sends one's rows to the other.
 
 use std::fs;
 use std::io;
@@ -19,11 +23,55 @@ const MAX_PENDING: usize = 500;
 const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// How many answers to send in one pass before yielding.
 const BATCH: usize = 50;
+/// The folder, inside the app's own, that every queue is in.
+const FOLDER: &str = "outbox";
 
 pub(crate) struct Endpoint {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub timeout: Duration,
+    /// The name of this endpoint's queue: see [`queue_name`].
+    pub queue: String,
+}
+
+/// The name of the folder a sink keeps its unsent rows in, made from where
+/// it sends them: the address, and any headers the app added. The same
+/// place gets the same name on every run, so rows left by an earlier run
+/// still go out, and two places never get the same one, so neither sends
+/// the other's rows.
+///
+/// Changing the address or one of those headers therefore starts a new
+/// queue. Rows still waiting in the old one are not sent to the new place:
+/// they stay put until they are too old to send, and are then cleared away
+/// (see [`Outbox::sweep`]).
+pub(crate) fn queue_name(url: &str, headers: &[(String, String)]) -> String {
+    // Header names are the same whatever their case, and the order they
+    // were added in says nothing about where a row goes.
+    let mut headers: Vec<(String, &str)> = headers
+        .iter()
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.as_str()))
+        .collect();
+    headers.sort();
+
+    // FNV-1a. It has to give the same answer on every platform and in every
+    // version, which the hashers in the standard library do not promise.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(url.as_bytes());
+    for (name, value) in &headers {
+        // Neither an address nor a header can hold a line break, so this
+        // cannot be confused with a longer address.
+        feed(b"\n");
+        feed(name.as_bytes());
+        feed(b":");
+        feed(value.as_bytes());
+    }
+    format!("{hash:016x}")
 }
 
 /// Why an answer was not delivered. Passed to the sink's error callback.
@@ -85,6 +133,9 @@ pub(crate) enum Pass {
 }
 
 pub(crate) struct Outbox {
+    /// The folder all of this app's queues are in.
+    root: PathBuf,
+    /// This endpoint's own queue, a folder inside `root`.
     dir: PathBuf,
     endpoint: Endpoint,
     transport: Box<dyn Transport>,
@@ -92,15 +143,19 @@ pub(crate) struct Outbox {
 }
 
 impl Outbox {
+    /// Open this endpoint's queue in `dir`, the app's folder, making it if
+    /// this is the first time anything is sent there.
     pub(crate) fn open(
         dir: &Path,
         endpoint: Endpoint,
         transport: Box<dyn Transport>,
         on_error: ErrorCallback,
     ) -> io::Result<Self> {
-        let dir = dir.join("outbox");
+        let root = dir.join(FOLDER);
+        let dir = root.join(&endpoint.queue);
         fs::create_dir_all(&dir)?;
         Ok(Self {
+            root,
             dir,
             endpoint,
             transport,
@@ -116,7 +171,11 @@ impl Outbox {
         let partial = self.dir.join(format!("{name}.partial"));
         // Write to one side and rename, so a crash cannot leave half a file
         // where a whole one is expected.
-        let written = fs::write(&partial, body).and_then(|()| fs::rename(&partial, &path));
+        let write = || fs::write(&partial, body).and_then(|()| fs::rename(&partial, &path));
+        // The folder may have gone since it was opened: someone cleared the
+        // app's data, or another sink found it empty and long unused (see
+        // `sweep`). An answer is worth making it again for.
+        let written = write().or_else(|_| fs::create_dir_all(&self.dir).and_then(|()| write()));
         if let Err(e) = written {
             let _ = fs::remove_file(&partial);
             self.report(DeliveryError::Storage {
@@ -155,6 +214,33 @@ impl Outbox {
         if files.len() > MAX_PENDING {
             for path in &files[..files.len() - MAX_PENDING] {
                 let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Clear away what nothing will ever send. A queue is only sent by the
+    /// sink it belongs to, so the rows of a place the app has stopped
+    /// sending to would otherwise stay on disk for good. This removes rows
+    /// too old to send from every queue, and a queue other than this one
+    /// once it is empty and has not been touched for as long.
+    pub(crate) fn sweep(&self, now: SystemTime) {
+        let cutoff = unix_millis(now).saturating_sub(MAX_AGE.as_millis());
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return;
+        };
+        for queue in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+            if !queue.is_dir() {
+                continue;
+            }
+            // Asked first, because emptying the folder counts as touching it.
+            let unused = fs::metadata(&queue)
+                .and_then(|folder| folder.modified())
+                .is_ok_and(|changed| unix_millis(changed) < cutoff);
+            remove_older_than(&queue, cutoff);
+            if unused && queue != self.dir {
+                // Fails, as it should, while anything is left inside. A
+                // sink that still uses it makes it again: see `store`.
+                let _ = fs::remove_dir(&queue);
             }
         }
     }
@@ -220,6 +306,19 @@ impl Outbox {
 /// When a queued file was stored, from its name.
 fn queued_at(path: &Path) -> Option<u128> {
     path.file_name()?.to_str()?.split('-').next()?.parse().ok()
+}
+
+/// Delete the queued files in `dir` that were stored before `cutoff`,
+/// half-written ones included. Whatever is not named as a queued file stays.
+fn remove_older_than(dir: &Path, cutoff: u128) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+        if path.is_file() && queued_at(&path).is_some_and(|at| at < cutoff) {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 /// How long to wait after `failures` failed passes in a row: doubling from
@@ -289,10 +388,15 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     fn endpoint() -> Endpoint {
+        endpoint_at("https://example.test/answers")
+    }
+
+    fn endpoint_at(url: &str) -> Endpoint {
         Endpoint {
-            url: "https://example.test/answers".to_owned(),
+            url: url.to_owned(),
             headers: Vec::new(),
             timeout: Duration::from_secs(1),
+            queue: queue_name(url, &[]),
         }
     }
 
@@ -455,6 +559,122 @@ mod tests {
         assert_eq!(f.outbox.send_pending(), Pass::More);
         assert_eq!(f.outbox.pending().len(), 5);
         assert_eq!(f.outbox.send_pending(), Pass::Empty);
+    }
+
+    #[test]
+    fn a_place_keeps_its_queue_and_shares_it_with_no_other() {
+        let url = "https://example.test/answers";
+        let header = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        let keyed = [header("X-Key", "one")];
+
+        // Written out, because a name that came out differently in a later
+        // version would leave behind every row waiting on disk in an app
+        // that updates PollBear.
+        assert_eq!(queue_name(url, &[]), "0d8fac8a2cef182e");
+        assert_eq!(queue_name(url, &keyed), "2234dee21d0be8a4");
+
+        // Another address is another place, and so is another key, whether
+        // it rides in the address or in a header.
+        assert_ne!(
+            queue_name("https://example.test/answers?key=a", &[]),
+            queue_name("https://example.test/answers?key=b", &[])
+        );
+        assert_ne!(
+            queue_name(url, &keyed),
+            queue_name(url, &[header("X-Key", "two")])
+        );
+        assert_ne!(queue_name(url, &keyed), queue_name(url, &[]));
+
+        // How the headers are spelled, and the order they were added in,
+        // make no difference.
+        assert_eq!(
+            queue_name(url, &[header("X-Key", "one"), header("X-Other", "1")]),
+            queue_name(url, &[header("x-other", "1"), header("x-key", "one")])
+        );
+    }
+
+    #[test]
+    fn two_queues_in_one_app_keep_their_rows_apart() {
+        let scratch = Scratch::new("two-queues");
+        let first_server = FakeTransport::answering([Ok(201)]);
+        let second_server = FakeTransport::answering([Ok(201)]);
+        let mut first = Outbox::open(
+            &scratch.0,
+            endpoint_at("https://one.example.test/answers"),
+            Box::new(first_server.clone()),
+            Box::new(|_| {}),
+        )
+        .unwrap();
+        let mut second = Outbox::open(
+            &scratch.0,
+            endpoint_at("https://two.example.test/answers"),
+            Box::new(second_server.clone()),
+            Box::new(|_| {}),
+        )
+        .unwrap();
+        first.store("a", "for the first", at(1));
+        second.store("b", "for the second", at(2));
+
+        assert_eq!(first.send_pending(), Pass::Empty);
+        assert_eq!(first_server.bodies(), ["for the first"]);
+        assert_eq!(second.pending().len(), 1, "the second's row is its own");
+
+        assert_eq!(second.send_pending(), Pass::Empty);
+        assert_eq!(second_server.bodies(), ["for the second"]);
+        assert_eq!(first_server.bodies(), ["for the first"]);
+    }
+
+    #[test]
+    fn a_queue_whose_folder_has_gone_is_made_again() {
+        let mut f = fixture([Ok(201)]);
+        fs::remove_dir_all(&f.outbox.root).unwrap();
+        f.outbox.store("a", "first", at(1));
+        assert_eq!(f.outbox.send_pending(), Pass::Empty);
+        assert_eq!(f.transport.bodies(), ["first"]);
+        assert!(f.errors.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rows_nothing_will_send_are_cleared_away_once_too_old() {
+        let f = fixture([Ok(201)]);
+        let now = SystemTime::now();
+        let long_ago = now - MAX_AGE - Duration::from_secs(60);
+        let named = |when: SystemTime, id: &str| format!("{:015}-{id}.json", unix_millis(when));
+
+        // The queue of a place this app no longer sends to.
+        let dropped = f.outbox.root.join("0123456789abcdef");
+        fs::create_dir_all(&dropped).unwrap();
+        let old = dropped.join(named(long_ago, "old"));
+        let young = dropped.join(named(now, "young"));
+        fs::write(&old, "old").unwrap();
+        fs::write(&young, "young").unwrap();
+        // A half-written row in this sink's own queue.
+        let half = f
+            .outbox
+            .dir
+            .join(format!("{}.partial", named(long_ago, "half")));
+        fs::write(&half, "half").unwrap();
+        // And a file that is none of ours.
+        let other = dropped.join("notes.txt");
+        fs::write(&other, "not a row").unwrap();
+
+        f.outbox.sweep(now);
+        assert!(!old.exists(), "too old to send, in a queue nothing sends");
+        assert!(!half.exists());
+        assert!(young.exists(), "young enough that its place may come back");
+        assert!(other.exists(), "not named as a row, so not ours to delete");
+        assert!(f.transport.bodies().is_empty(), "and none of it was sent");
+
+        // An empty queue is left while a sink that is running may own it.
+        fs::remove_file(&young).unwrap();
+        fs::remove_file(&other).unwrap();
+        f.outbox.sweep(now);
+        assert!(dropped.exists());
+
+        // Untouched for as long as a row is kept, it goes. This one stays.
+        f.outbox.sweep(now + MAX_AGE + Duration::from_secs(120));
+        assert!(!dropped.exists());
+        assert!(f.outbox.dir.exists());
     }
 
     #[test]
