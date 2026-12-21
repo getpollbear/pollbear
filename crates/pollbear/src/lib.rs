@@ -89,6 +89,8 @@ mod frame;
 mod guard;
 #[cfg(feature = "http")]
 pub mod http;
+#[cfg(any(windows, test))]
+mod inbox;
 #[cfg(any(feature = "http", feature = "selftest"))]
 mod json;
 mod layout;

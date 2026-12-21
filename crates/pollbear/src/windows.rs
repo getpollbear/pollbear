@@ -32,7 +32,7 @@ use std::io;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
 use std::rc::{Rc, Weak};
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 use raw_window_handle::RawWindowHandle;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -77,6 +77,7 @@ use crate::Error;
 use crate::controller::{Controller, MAX_TEXT, Surface};
 use crate::frame;
 use crate::guard::guard;
+use crate::inbox::Inbox;
 use crate::layout::{self, Rect};
 use crate::paint::{Align, FontRole, Painter};
 use crate::theme::{Rgba, Theme};
@@ -108,8 +109,12 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const EM_LIMITTEXT: u32 = 0x00C5;
 const EM_GETRECT: u32 = 0x00B2;
 
-/// Private message: `lparam` is a leaked `Box<Box<dyn FnOnce() + Send>>` to
-/// run on this thread. This is how other threads reach the UI thread.
+/// Private message: another thread has left something in the panel's inbox
+/// to run on this thread. This is how other threads reach the UI thread.
+///
+/// The message carries nothing, and nothing in it is read. Any program on
+/// the same desktop can post it to the card, and all that does is look in
+/// the inbox (see `inbox.rs`).
 const WM_APP_RUN: u32 = WM_APP + 1;
 
 thread_local! {
@@ -165,6 +170,10 @@ struct Inner {
     /// The controls put on the card for a screen reader to find, in reading
     /// order. See `windows_access.rs`.
     ghosts: RefCell<Vec<access::Ghost>>,
+    /// What other threads have asked this one to run. Shared with every
+    /// `UiThread` made for this panel, and closed when the card's window
+    /// goes.
+    inbox: Arc<Inbox>,
 }
 
 pub(crate) struct Panel(Rc<Inner>);
@@ -251,6 +260,7 @@ impl Panel {
                 frame: Cell::new(frame),
                 frame_for: Cell::new(None),
                 ghosts: RefCell::new(Vec::new()),
+                inbox: Arc::new(Inbox::new()),
             });
 
             // The window procedures find their panel through this pointer.
@@ -287,6 +297,7 @@ impl Panel {
             hwnd: self.0.hwnd.get() as isize,
             // SAFETY: Win32 query. `attach` runs on the UI thread.
             thread: unsafe { GetCurrentThreadId() },
+            inbox: self.0.inbox.clone(),
         }
     }
 }
@@ -943,6 +954,9 @@ impl Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        // Before the window goes, so that no other thread posts to a handle
+        // Windows may by then have given to some other window.
+        let unrun = self.inbox.close();
         // SAFETY: Win32 calls on handles this panel created.
         unsafe {
             let hook = self.hook.get();
@@ -970,16 +984,20 @@ impl Drop for Inner {
         }
         // The thread-local may already be gone during thread teardown.
         let _ = PANELS.try_with(|panels| panels.borrow_mut().retain(|p| p.strong_count() > 0));
+        // Last, with the panel taken apart: what is let go of here may hold
+        // a handle to another card, and take that one away in turn.
+        drop(unrun);
     }
 }
 
-/// Runs closures on the UI thread, from any thread, by posting them to the
-/// card's own window.
-#[derive(Clone, Copy, Debug)]
+/// Runs closures on the UI thread, from any thread, by leaving them in the
+/// panel's inbox and posting a wake-up to the card's own window.
+#[derive(Clone)]
 pub(crate) struct UiThread {
     /// The card's window, as an integer so this type is `Send`.
     hwnd: isize,
     thread: u32,
+    inbox: Arc<Inbox>,
 }
 
 impl UiThread {
@@ -991,15 +1009,18 @@ impl UiThread {
             f();
             return;
         }
-        let boxed = Box::into_raw(Box::new(f));
-        // SAFETY: on success `wndproc` takes ownership of `boxed` when it
-        // handles WM_APP_RUN.
-        let posted = unsafe { PostMessageW(self.hwnd as HWND, WM_APP_RUN, 0, boxed as LPARAM) };
-        if posted == 0 {
-            // The window is gone, so there is no card left to act on.
-            // SAFETY: the message was not queued, so we still own the box.
-            drop(unsafe { Box::from_raw(boxed) });
-        }
+        let hwnd = self.hwnd as HWND;
+        let unrun = self.inbox.leave(f, || {
+            // SAFETY: Win32 call. The inbox is open, so the card's window
+            // is still there: the inbox is closed before Windows has done
+            // destroying it, and cannot be closed while this runs. Posting
+            // waits for no one and calls nothing of ours.
+            unsafe { PostMessageW(hwnd, WM_APP_RUN, 0, 0) != 0 }
+        });
+        // If it came back, the window is gone (or its queue is full), so
+        // there is no card left to act on. Dropped out here, not in the
+        // inbox: it may hold a handle whose own drop comes back this way.
+        drop(unrun);
     }
 }
 
@@ -1177,12 +1198,19 @@ unsafe extern "system" fn wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     if message == WM_APP_RUN {
-        // Take the closure whatever state the panel is in, so it is never
-        // leaked. It finds its own controller, or does nothing.
-        // SAFETY: `lparam` is the box leaked by `UiThread::run`, delivered
-        // exactly once.
-        let f = unsafe { Box::from_raw(lparam as *mut Box<dyn FnOnce() + Send>) };
-        guard((), *f);
+        // Nothing the message carries is read: whoever sent it, all it does
+        // is run what this panel's own threads left in its inbox. With no
+        // panel behind the window any more, the inbox has been closed and
+        // emptied already.
+        // SAFETY: called by Windows on the window's own thread.
+        let inbox = unsafe { panel_for(hwnd) }.map(|inner| inner.inbox.clone());
+        // Only the inbox is held on to while they run, not the panel: one
+        // of them may be what takes the card away. Each finds its own
+        // controller, or does nothing, and a panic in one must not unwind
+        // into the host's message loop or keep the rest from running.
+        while let Some(task) = inbox.as_ref().and_then(|inbox| inbox.take()) {
+            guard((), task);
+        }
         return 0;
     }
 
@@ -1315,9 +1343,16 @@ unsafe extern "system" fn wndproc(
                 inner.shown.set(false);
                 // SAFETY: Win32 call on the window being destroyed.
                 unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+                // No other thread can reach this one through the window
+                // from here on, so none is left to try. What they asked for
+                // and nobody got to is not run: there is no card to act on.
+                let unrun = inner.inbox.close();
                 if let Some(controller) = inner.controller() {
                     controller.host_closed();
                 }
+                // Let go of last. One of these may hold the last handle to
+                // this card, and dropping that takes the controller away.
+                drop(unrun);
                 None
             }
             _ => None,
@@ -1730,5 +1765,229 @@ unsafe fn make_font_of(size: f64, weight: u32, scale: f64) -> HFONT {
             0,
             face.as_ptr(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! These make a real card on a real, hidden window, and stand in for
+    //! the host's message loop themselves.
+
+    use std::num::NonZeroIsize;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use raw_window_handle::Win32WindowHandle;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    };
+
+    use super::*;
+
+    /// A window for a card to belong to, as a host's would be. Never shown,
+    /// and destroyed when dropped.
+    struct Host(HWND);
+
+    impl Host {
+        fn new() -> Self {
+            // One of the system's own classes, so there is none to register.
+            let class = wide("STATIC");
+            // SAFETY: plain Win32 calls; the result is checked.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    400,
+                    300,
+                    null_mut(),
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                )
+            };
+            assert!(
+                !hwnd.is_null(),
+                "could not make a window: {}",
+                io::Error::last_os_error()
+            );
+            Self(hwnd)
+        }
+
+        fn card(&self) -> Panel {
+            let handle = Win32WindowHandle::new(NonZeroIsize::new(self.0 as isize).unwrap());
+            Panel::attach(RawWindowHandle::Win32(handle)).expect("a card for the test's window")
+        }
+    }
+
+    impl Drop for Host {
+        fn drop(&mut self) {
+            // SAFETY: a window this test made, on the thread that made it.
+            unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    /// Hand this thread's messages to their windows, as a host's loop
+    /// would, until `done` or until it has plainly taken too long.
+    fn pump_until(done: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            // SAFETY: the usual loop, over this thread's own messages.
+            unsafe {
+                let mut message: MSG = zeroed();
+                while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+            if done() {
+                return true;
+            }
+            if Instant::now() > deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Sets its flag when dropped, to tell a closure that was let go of
+    /// from one that is still being held somewhere.
+    struct Marker(Arc<AtomicBool>);
+
+    impl Drop for Marker {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_wake_up_nobody_here_sent_runs_nothing() {
+        let host = Host::new();
+        let panel = host.card();
+        let card = panel.0.hwnd.get();
+
+        // What any program on the same desktop can do: send the card its
+        // private message, with whatever it likes in it. Each of these was
+        // once read as the address of something to run.
+        for forged in [0isize, 1, -1, 0x1234_5678] {
+            // SAFETY: Win32 calls on the card's own window.
+            unsafe {
+                assert_eq!(SendMessageW(card, WM_APP_RUN, 0, forged), 0);
+                assert_ne!(PostMessageW(card, WM_APP_RUN, forged as usize, forged), 0);
+            }
+        }
+        assert!(pump_until(|| true));
+
+        // And the card still does what its own threads ask of it.
+        let ran = Arc::new(AtomicBool::new(false));
+        let (ui, flag) = (panel.ui_thread(), ran.clone());
+        thread::spawn(move || ui.run(Box::new(move || flag.store(true, Ordering::SeqCst))));
+        assert!(
+            pump_until(|| ran.load(Ordering::SeqCst)),
+            "what another thread asked for should still be run"
+        );
+    }
+
+    #[test]
+    fn what_other_threads_ask_for_runs_here_in_order() {
+        let host = Host::new();
+        let panel = host.card();
+        let ui = panel.ui_thread();
+        let here = thread::current().id();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+
+        let log = seen.clone();
+        thread::spawn(move || {
+            for n in 0..20 {
+                let log = log.clone();
+                ui.run(Box::new(move || {
+                    log.lock().unwrap().push((n, thread::current().id()));
+                }));
+            }
+        });
+
+        assert!(
+            pump_until(|| seen.lock().unwrap().len() == 20),
+            "only {} of 20 were run",
+            seen.lock().unwrap().len()
+        );
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().map(|(n, _)| *n).eq(0..20),
+            "in the order they were asked for: {seen:?}"
+        );
+        assert!(
+            seen.iter().all(|(_, thread)| *thread == here),
+            "and on the UI thread"
+        );
+    }
+
+    /// Ask for something from another thread once the card is gone, and
+    /// say whether it was run and whether it was let go of.
+    fn ask_after(ui: UiThread) -> (bool, bool) {
+        let ran = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (flag, marker) = (ran.clone(), Marker(dropped.clone()));
+        thread::spawn(move || {
+            ui.run(Box::new(move || {
+                let _held = &marker;
+                flag.store(true, Ordering::SeqCst);
+            }));
+        })
+        .join()
+        .unwrap();
+        pump_until(|| true);
+        (ran.load(Ordering::SeqCst), dropped.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn nothing_is_run_for_a_card_that_has_been_taken_away() {
+        let host = Host::new();
+        let panel = host.card();
+        let ui = panel.ui_thread();
+        drop(panel);
+        assert_eq!(ask_after(ui), (false, true), "(run, let go of)");
+    }
+
+    #[test]
+    fn nothing_is_run_once_the_host_window_has_closed() {
+        let host = Host::new();
+        let panel = host.card();
+        let ui = panel.ui_thread();
+        // Windows destroys the card along with the window that owns it.
+        drop(host);
+        assert!(panel.0.hwnd.get().is_null(), "the card should be gone");
+        assert_eq!(ask_after(ui), (false, true), "(run, let go of)");
+    }
+
+    #[test]
+    fn what_was_waiting_when_the_window_closed_is_let_go_of() {
+        let host = Host::new();
+        let panel = host.card();
+        let ui = panel.ui_thread();
+        let ran = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (flag, marker) = (ran.clone(), Marker(dropped.clone()));
+        // Asked for, but the window closes before the loop gets to it.
+        thread::spawn(move || {
+            ui.run(Box::new(move || {
+                let _held = &marker;
+                flag.store(true, Ordering::SeqCst);
+            }));
+        })
+        .join()
+        .unwrap();
+        drop(host);
+        pump_until(|| true);
+        assert!(!ran.load(Ordering::SeqCst), "there is no card to act on");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "and it is not kept for ever"
+        );
     }
 }
