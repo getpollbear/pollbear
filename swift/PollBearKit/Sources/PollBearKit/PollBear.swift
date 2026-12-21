@@ -423,7 +423,8 @@ public final class PollBear: @unchecked Sendable {
     /// given offline goes out later. Call ``setApp(id:version:storageDirectory:)``
     /// first.
     ///
-    /// - Returns: False if the queue could not be set up.
+    /// - Returns: False if the queue could not be set up, or if `projectURL`
+    ///   does not start with `https://`.
     @discardableResult
     public func sendToSupabase(projectURL: String, publishableKey: String) -> Bool {
         pollbear_send_to_supabase(panel, projectURL, publishableKey)
@@ -432,13 +433,17 @@ public final class PollBear: @unchecked Sendable {
     /// Send the same rows as a JSON `POST` to any URL.
     ///
     /// - Parameters:
-    ///   - url: Where to send them.
+    ///   - url: Where to send them. It has to start with `https://`. Plain
+    ///     `http` is taken for this machine alone (`localhost`,
+    ///     `127.0.0.1`), which is how a server is tried out. A redirect is
+    ///     not followed: the row is dropped instead.
     ///   - headers: Added to every request: a key the server asks for, say.
     ///     A header is part of where the rows go, as the URL is. Rows that
     ///     could not be sent wait on disk for a later run that sends to the
     ///     same place, so give a header the same value every time the app
     ///     runs.
-    /// - Returns: False if the queue could not be set up.
+    /// - Returns: False if the queue could not be set up, or if `url` is
+    ///   not such an address.
     @discardableResult
     public func sendToWebhook(_ url: String, headers: [String: String] = [:]) -> Bool {
         let headers = Self.inOrder(headers)

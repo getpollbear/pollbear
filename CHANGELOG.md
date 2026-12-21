@@ -20,7 +20,8 @@ Everything so far. 0.1.0 will be the first release.
   lasts across runs.
 - **Answers.** A callback in your own code. With the `http` feature, a table
   in your own Supabase project or any URL that takes a JSON `POST`, queued
-  on disk and sent in the background.
+  on disk and sent in the background. They go over `https` only, and never
+  on to wherever a redirect points.
 - **Languages.** The card's own words in 28 languages, or in words of yours.
 - **Screen readers.** What is on the card can be read, an answer pressed and
   a follow-up typed, through the interfaces VoiceOver, Narrator, NVDA and

@@ -81,7 +81,8 @@ pub(crate) fn queue_name(url: &str, headers: &[(String, String)]) -> String {
 #[non_exhaustive]
 pub enum DeliveryError {
     /// The server answered with a status that will not change on a retry
-    /// (a bad key, a missing table, a row it refuses). The answer was dropped.
+    /// (a bad key, a missing table, a row it refuses, a redirect to another
+    /// address). The answer was dropped.
     Rejected {
         /// The HTTP status the server answered with.
         status: u16,

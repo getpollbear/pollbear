@@ -15,6 +15,9 @@ pub(crate) struct Request<'a> {
 pub(crate) trait Transport: Send {
     /// Send the request. `Ok` is the HTTP status code; `Err` means no HTTP
     /// answer came back at all (offline, DNS, TLS, timeout).
+    ///
+    /// A redirect is never followed. Its own status comes back, for
+    /// [`verdict`] to refuse.
     fn post(&self, request: &Request<'_>) -> Result<u16, String>;
 }
 

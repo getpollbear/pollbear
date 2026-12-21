@@ -229,12 +229,17 @@ void pollbear_set_words(PollBearPanel *panel,
  * answered or dismissed. Create the table first with supabase/setup.sql.
  * Rows are queued on disk and sent in the background, so an answer given
  * offline goes out later. Call pollbear_set_app first. Returns false if the
- * queue could not be set up. */
+ * queue could not be set up, or if project_url does not start with
+ * https://. */
 bool pollbear_send_to_supabase(PollBearPanel *panel,
                                const char *project_url,
                                const char *publishable_key);
 
-/* The same, as a JSON POST to any URL. */
+/* The same, as a JSON POST to any URL that starts with https://. Plain http
+ * is taken for this machine alone (localhost, 127.0.0.1), which is how a
+ * server is tried out, and this returns false for any other address. A
+ * redirect is not followed: the row is dropped, and standard error says
+ * so. */
 bool pollbear_send_to_webhook(PollBearPanel *panel, const char *url);
 
 /* The same JSON POST, with headers of your own added to every request: a key

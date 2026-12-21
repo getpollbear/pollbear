@@ -441,6 +441,17 @@ final class PollBearKitTests: XCTestCase {
         XCTAssertTrue(bear.sendToWebhook("http://127.0.0.1:9/pollbear"))
     }
 
+    func testAnswersAreNotSentInTheClear() throws {
+        let bear = try makeBear()
+        XCTAssertFalse(bear.sendToWebhook("http://example.com/pollbear"))
+        XCTAssertFalse(
+            bear.sendToSupabase(
+                projectURL: "http://abcdefgh.supabase.co", publishableKey: "sb_publishable_tests"))
+        // Plain http is taken for this machine alone. Nothing listens on
+        // this port, and no card goes up, so nothing is sent.
+        XCTAssertTrue(bear.sendToWebhook("http://localhost:9/pollbear"))
+    }
+
     func testAWebhookGetsTheHeadersItWasGiven() throws {
         let server = try Server()
         defer { server.stop() }

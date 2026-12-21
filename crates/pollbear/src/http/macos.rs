@@ -1,19 +1,62 @@
 //! macOS sender: `NSURLSession`, the system's own URL loader. It honours the
 //! proxy settings and certificates configured on the machine.
 
+use std::ptr::null_mut;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use block2::RcBlock;
+use block2::{DynBlock, RcBlock};
 use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AnyThread, define_class, msg_send};
 use objc2_foundation::{
-    NSData, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSString, NSURL, NSURLResponse,
-    NSURLSession, NSURLSessionConfiguration,
+    NSData, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSString, NSURL, NSURLRequest,
+    NSURLResponse, NSURLSession, NSURLSessionConfiguration, NSURLSessionDelegate, NSURLSessionTask,
+    NSURLSessionTaskDelegate,
 };
 
 use super::transport::{Request, Transport};
 
 pub(crate) struct SystemTransport;
+
+define_class!(
+    // SAFETY:
+    // - NSObject asks nothing of its subclasses.
+    // - NoRedirects does not implement Drop.
+    #[unsafe(super(NSObject))]
+    struct NoRedirects;
+
+    unsafe impl NSObjectProtocol for NoRedirects {}
+
+    unsafe impl NSURLSessionDelegate for NoRedirects {}
+
+    unsafe impl NSURLSessionTaskDelegate for NoRedirects {
+        /// The server answered with a redirect, and the loader asks what to
+        /// send next. Nothing: left to itself it would send the request on
+        /// to wherever the server pointed, with every header the app added,
+        /// a key among them. Answering with no request makes the redirect
+        /// itself the response, and its status is what `post` returns.
+        #[unsafe(method(URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:))]
+        fn will_redirect(
+            &self,
+            _session: &NSURLSession,
+            _task: &NSURLSessionTask,
+            _response: &NSHTTPURLResponse,
+            _request: &NSURLRequest,
+            completion_handler: &DynBlock<dyn Fn(*mut NSURLRequest)>,
+        ) {
+            completion_handler.call((null_mut(),));
+        }
+    }
+);
+
+impl NoRedirects {
+    fn new() -> Retained<Self> {
+        let this = Self::alloc().set_ivars(());
+        // SAFETY: NSObject's `init`, which is all there is to set up.
+        unsafe { msg_send![super(this), init] }
+    }
+}
 
 impl Transport for SystemTransport {
     fn post(&self, request: &Request<'_>) -> Result<u16, String> {
@@ -39,7 +82,17 @@ fn post(request: &Request<'_>) -> Result<u16, String> {
 
     // Ephemeral: no cookies, cache or credentials are written to disk.
     let configuration = NSURLSessionConfiguration::ephemeralSessionConfiguration();
-    let session = NSURLSession::sessionWithConfiguration(&configuration);
+    let no_redirects = NoRedirects::new();
+    // SAFETY: with no queue named, the session makes one of its own to call
+    // the delegate on, and the delegate holds nothing a thread could trip
+    // over. The session keeps the delegate until it is invalidated below.
+    let session = unsafe {
+        NSURLSession::sessionWithConfiguration_delegate_delegateQueue(
+            &configuration,
+            Some(ProtocolObject::from_ref(&*no_redirects)),
+            None,
+        )
+    };
 
     let (tx, rx) = mpsc::channel::<Result<u16, String>>();
     let done = RcBlock::new(

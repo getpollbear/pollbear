@@ -8,9 +8,10 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Networking::WinHttp::{
     URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
     WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetTimeouts,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 
 use super::transport::{Request, Transport};
@@ -103,6 +104,22 @@ unsafe fn post(request: &Request<'_>) -> Result<u16, String> {
 
         let timeout = i32::try_from(request.timeout.as_millis()).unwrap_or(i32::MAX);
         WinHttpSetTimeouts(exchange.0, timeout, timeout, timeout, timeout);
+
+        // A redirect is an answer, not somewhere to go next. Left to itself
+        // WinHTTP would send the request on to wherever the server pointed,
+        // with every header the app added, a key among them. Told never to,
+        // it hands back the redirect's own status. If it cannot be told,
+        // nothing is sent.
+        let never: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        if WinHttpSetOption(
+            exchange.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&raw const never).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        ) == 0
+        {
+            return Err(last_error("turn redirects off"));
+        }
 
         let headers: String = request
             .headers

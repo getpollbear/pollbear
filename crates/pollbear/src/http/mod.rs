@@ -19,6 +19,12 @@
 //! operating system's own networking (`NSURLSession`, WinHTTP), so the
 //! machine's proxy settings and certificates apply.
 //!
+//! Rows go out over `https` only, and only to the address you gave. Plain
+//! `http` is taken for this machine alone, which is how a server is tried
+//! out before it has a certificate. A redirect is not followed: that would
+//! hand the row, and any key sent with it, to wherever the server pointed.
+//! The row is refused instead (see [`DeliveryError::Rejected`]).
+//!
 //! Each row carries a random id chosen in the app, so a row that is sent
 //! twice is stored once. The only thing identifying the sender is a random
 //! install id, made the first time the app runs and tied to nothing else.
@@ -70,6 +76,9 @@ pub const DEFAULT_TABLE: &str = "pollbear_responses";
 
 /// Send a row as a JSON `POST` to `url` each time a card is shown, answered
 /// or dismissed.
+///
+/// `url` has to start with `https://`, or [`Builder::start`] refuses it:
+/// see [`StartError::NotHttps`].
 pub fn webhook(url: impl Into<String>) -> Builder {
     Builder::new(Target::Webhook { url: url.into() })
 }
@@ -218,6 +227,9 @@ impl Builder {
                 format!("{}/rest/v1/{table}", project_url.trim_end_matches('/'))
             }
         };
+        if !is_https_or_local(&url) {
+            return Err(StartError::NotHttps);
+        }
         // Named before our own headers go in, so the queue is not lost if a
         // later version sends different ones. The Supabase key is one of
         // ours: a new key for the same table keeps the queue.
@@ -246,6 +258,11 @@ pub enum StartError {
     Storage(io::Error),
     /// The table name has characters other than letters, digits and `_`.
     InvalidTable(String),
+    /// The address does not start with `https://`. Over plain `http` the
+    /// answers, and any key sent with them, can be read on the way. It is
+    /// taken for this machine alone (`localhost`, `127.0.0.1` or `[::1]`),
+    /// which is how a server is tried out before it has a certificate.
+    NotHttps,
 }
 
 impl fmt::Display for StartError {
@@ -254,11 +271,43 @@ impl fmt::Display for StartError {
             StartError::NoStorageDir => write!(f, "no data folder found for the answer queue"),
             StartError::Storage(e) => write!(f, "could not set up the answer queue: {e}"),
             StartError::InvalidTable(table) => write!(f, "not a usable table name: {table:?}"),
+            StartError::NotHttps => write!(
+                f,
+                "answers are only sent to an https address (or over http to localhost)"
+            ),
         }
     }
 }
 
 impl std::error::Error for StartError {}
+
+/// Whether rows may be sent to `url`: over `https`, or over plain `http` to
+/// this machine.
+///
+/// This reads no more of an address than it needs, and not as carefully as
+/// the system will when it sends. So it takes an `http` address for this
+/// machine only when what stands between `http://` and the first `/`, or
+/// the end, is exactly one of this machine's names, with a port or without.
+/// Anything cleverer there (a user name before an `@`, a backslash, a `?`,
+/// a longer name that starts the same) is refused, whatever the system
+/// would have made of it.
+fn is_https_or_local(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if scheme.eq_ignore_ascii_case("https") {
+        return true;
+    }
+    if !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => authority,
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+}
 
 /// A [`Sink`] that sends what happens to each card to an HTTP endpoint.
 /// Made by [`webhook`] or [`supabase`]; hand it to
@@ -379,7 +428,7 @@ mod tests {
     }
 
     /// A tiny HTTP server that records each request and answers with a
-    /// fixed status.
+    /// fixed status, and with a `Location` if it was started to redirect.
     struct Server {
         port: u16,
         received: Arc<Mutex<Vec<Captured>>>,
@@ -392,6 +441,15 @@ mod tests {
         }
 
         fn on(listener: TcpListener, status: u16) -> Self {
+            Self::serve(listener, status, None)
+        }
+
+        /// A server that answers every request by pointing at `to`.
+        fn redirecting(status: u16, to: String) -> Self {
+            Self::serve(TcpListener::bind("127.0.0.1:0").unwrap(), status, Some(to))
+        }
+
+        fn serve(listener: TcpListener, status: u16, location: Option<String>) -> Self {
             let port = listener.local_addr().unwrap().port();
             listener.set_nonblocking(true).unwrap();
             let received = Arc::new(Mutex::new(Vec::new()));
@@ -401,7 +459,7 @@ mod tests {
                 while !stopping.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            if let Some(request) = handle(stream, status) {
+                            if let Some(request) = handle(stream, status, location.as_deref()) {
                                 log.lock().unwrap().push(request);
                             }
                         }
@@ -459,7 +517,7 @@ mod tests {
         }
     }
 
-    fn handle(mut stream: TcpStream, status: u16) -> Option<Captured> {
+    fn handle(mut stream: TcpStream, status: u16, location: Option<&str>) -> Option<Captured> {
         stream.set_nonblocking(false).ok()?;
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
         let mut data = Vec::new();
@@ -494,8 +552,12 @@ mod tests {
             }
             body.extend_from_slice(&chunk[..n]);
         }
-        let reply =
-            format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let location = location
+            .map(|to| format!("Location: {to}\r\n"))
+            .unwrap_or_default();
+        let reply = format!(
+            "HTTP/1.1 {status} Test\r\n{location}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
         stream.write_all(reply.as_bytes()).ok()?;
         Some(Captured {
             request_line,
@@ -706,6 +768,46 @@ mod tests {
     }
 
     #[test]
+    fn a_redirect_is_not_followed() {
+        // 302 is the common one. 307 and 308 ask for the very same request
+        // to be made again at the new address, body and headers included.
+        for status in [302, 307, 308] {
+            let elsewhere = Server::start(200);
+            let redirecting = Server::redirecting(status, elsewhere.url("/elsewhere"));
+            let scratch = Scratch::new(&format!("redirect-{status}"));
+            let errors = Arc::new(Mutex::new(Vec::new()));
+            let log = errors.clone();
+            let mut sink = quick(webhook(redirecting.url("/answers")).header("X-Secret", "s3cret"))
+                .on_error(move |e| log.lock().unwrap().push(e.clone()))
+                .start(&app(&scratch))
+                .unwrap();
+
+            sink.event(&answer("export-quality", 2, "Good"));
+
+            assert_eq!(
+                redirecting.wait_for(1).len(),
+                1,
+                "the row should reach the place it was sent to ({status})"
+            );
+            wait_until_drained(&scratch);
+            settle();
+            assert_eq!(
+                elsewhere.so_far(),
+                0,
+                "nothing, and no key, should go where a {status} points"
+            );
+            assert_eq!(redirecting.so_far(), 1, "and the row is not sent again");
+            // The app is told, so a row lost to a moved address is not lost
+            // in silence.
+            assert_eq!(
+                *errors.lock().unwrap(),
+                [DeliveryError::Rejected { status }],
+                "a {status} is the server refusing the row"
+            );
+        }
+    }
+
+    #[test]
     fn the_install_id_is_made_once_and_reused() {
         let server = Server::start(201);
         let scratch = Scratch::new("install");
@@ -736,6 +838,61 @@ mod tests {
             .table("responses?select=*")
             .start(&app(&scratch));
         assert!(matches!(result, Err(StartError::InvalidTable(_))));
+    }
+
+    #[test]
+    fn an_address_that_is_not_https_is_refused() {
+        let scratch = Scratch::new("not-https");
+        for url in [
+            "http://example.com/hooks/pollbear",
+            "http://192.168.1.20:8080/answers",
+            "ftp://example.com/answers",
+            "example.com/answers",
+            "//example.com/answers",
+            "",
+            " https://example.com/answers",
+            // Names that only look like this machine.
+            "http://localhost.example.com/answers",
+            "http://127.0.0.1.example.com/answers",
+            "http://127.0.0.1@example.com/answers",
+            "http://127.0.0.1:80@example.com/answers",
+            "http://localhost\\@example.com/answers",
+            "http://localhost:/answers",
+            "http://localhost?@example.com/answers",
+            "http://localhost#@example.com/answers",
+            "http://127.0.0.1?source=app",
+            "http://example.com/?next=http://localhost/",
+            "http://example.com/#http://localhost/",
+        ] {
+            let result = quick(webhook(url)).start(&app(&scratch));
+            assert!(
+                matches!(result, Err(StartError::NotHttps)),
+                "{url:?} should be refused"
+            );
+        }
+        let result = quick(supabase("http://abcdefgh.supabase.co", "k")).start(&app(&scratch));
+        assert!(matches!(result, Err(StartError::NotHttps)));
+        // Refused before anything is made on disk.
+        assert!(!scratch.0.join("outbox").exists());
+        assert!(!scratch.0.join("install-id").exists());
+    }
+
+    #[test]
+    fn https_and_this_machine_are_accepted() {
+        for url in [
+            "https://example.com/hooks/pollbear",
+            "HTTPS://example.com",
+            "https://abcdefgh.supabase.co/rest/v1/pollbear_responses",
+            "http://localhost/answers",
+            "http://localhost:3000/answers",
+            "http://LOCALHOST:3000",
+            "http://127.0.0.1:54321/rest/v1/pollbear_responses",
+            "http://127.0.0.1/?source=app",
+            "http://[::1]:8080/answers",
+            "http://[::1]/",
+        ] {
+            assert!(is_https_or_local(url), "{url:?} should be accepted");
+        }
     }
 
     // An app may send to more than one place, such as a table of its own

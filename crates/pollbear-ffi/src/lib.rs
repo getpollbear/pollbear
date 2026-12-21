@@ -895,7 +895,7 @@ unsafe fn headers_from(
 /// `supabase/setup.sql`. Rows are queued on disk and sent in the
 /// background, so an answer given offline goes out later.
 /// Call `pollbear_set_app` first. Returns false if the queue could not be
-/// set up.
+/// set up, or if `project_url` does not start with `https://`.
 ///
 /// # Safety
 /// `panel` must be null or come from an attach function and not be freed.
@@ -924,7 +924,14 @@ pub unsafe extern "C" fn pollbear_send_to_supabase(
 
 /// Send the same rows as a JSON `POST` to `url`. Queued and retried like
 /// `pollbear_send_to_supabase`. Call `pollbear_set_app` first.
-/// Returns false if the queue could not be set up.
+///
+/// `url` has to start with `https://`. Plain `http` is taken for this
+/// machine alone (`localhost`, `127.0.0.1`), which is how a server is tried
+/// out. A redirect is not followed: the row is dropped, and standard error
+/// says so.
+///
+/// Returns false if the queue could not be set up, or if `url` is not such
+/// an address.
 ///
 /// # Safety
 /// `panel` must be null or come from an attach function and not be freed.
@@ -960,9 +967,10 @@ pub unsafe extern "C" fn pollbear_send_to_webhook(
 /// not be sent wait on disk for a later run that sends to the same place,
 /// so give a header the same value every time the app runs.
 ///
-/// Returns false if the queue could not be set up. Also returns false, and
-/// sends nothing, if `header_count` is not zero and either array, or a
-/// string in one, is null.
+/// Returns false if the queue could not be set up, or if `url` is not an
+/// address `pollbear_send_to_webhook` takes. Also returns false, and sends
+/// nothing, if `header_count` is not zero and either array, or a string in
+/// one, is null.
 ///
 /// # Safety
 /// `panel` must be null or come from an attach function and not be freed.
