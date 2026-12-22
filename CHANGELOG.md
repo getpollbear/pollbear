@@ -9,6 +9,14 @@ that is already shipped, raises the middle number.
 
 ## Not released yet
 
+## 0.1.1
+
+On 22 December 2026. The library itself is the same as in 0.1.0.
+
+- **The page on crates.io.** Its pictures show and its links open. The
+  README that went out with 0.1.0 named them in a way crates.io could not
+  follow.
+
 ## 0.1.0
 
 The first release, on 22 December 2026.
