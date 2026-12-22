@@ -1,12 +1,16 @@
+<!-- Pictures and links to files are written as full addresses on purpose.
+     crates.io shows this page too, and it looks for a plain path such as
+     docs/card.png inside crates/pollbear, where none of these files are. -->
+
 <p align="center">
-  <img src="assets/logo/pollbear-c-peek.svg" width="128" height="128" alt="PollBear logo: a polar bear peeking up from the bottom edge of the icon">
+  <img src="https://raw.githubusercontent.com/getpollbear/pollbear/main/assets/logo/pollbear-c-peek.svg" width="128" height="128" alt="PollBear logo: a polar bear peeking up from the bottom edge of the icon">
 </p>
 
 <h1 align="center">PollBear</h1>
 
 <p align="center">A tiny native survey card for desktop apps. One question, one click, gone.</p>
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/window-dark.png"><img src="docs/window-light.png" alt="The card pinned to the corner of a SwiftUI window"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/getpollbear/pollbear/main/docs/window-dark.png"><img src="https://raw.githubusercontent.com/getpollbear/pollbear/main/docs/window-light.png" alt="The card pinned to the corner of a SwiftUI window"></picture>
 
 PollBear asks the people using your desktop app one question, at a moment
 you choose, in a small card in the corner of your window. They click an
@@ -53,7 +57,7 @@ iced, Tauri, SwiftUI and C, with what catches people out in each.
 
 | A score | A longer list | A follow-up in words |
 |---|---|---|
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/card-score-dark.png"><img src="docs/card-score-light.png" alt="A card with the numbers 0 to 10 in a row"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/card-list-dark.png"><img src="docs/card-list-light.png" alt="A card with five answers stacked one under another"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/card-follow-up-dark.png"><img src="docs/card-follow-up-light.png" alt="A card with a one-line text box, Skip and Send"></picture> |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/getpollbear/pollbear/main/docs/card-score-dark.png"><img src="https://raw.githubusercontent.com/getpollbear/pollbear/main/docs/card-score-light.png" alt="A card with the numbers 0 to 10 in a row"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/getpollbear/pollbear/main/docs/card-list-dark.png"><img src="https://raw.githubusercontent.com/getpollbear/pollbear/main/docs/card-list-light.png" alt="A card with five answers stacked one under another"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/getpollbear/pollbear/main/docs/card-follow-up-dark.png"><img src="https://raw.githubusercontent.com/getpollbear/pollbear/main/docs/card-follow-up-light.png" alt="A card with a one-line text box, Skip and Send"></picture> |
 
 ```rust
 Survey::score("recommend", "How likely are you to recommend Editor?", 0, 10)
@@ -140,27 +144,27 @@ first card is gone, click the window. The third click asks for a score.
 
 The most useful help needs no code: trying the card at a Windows desktop,
 listening to it with a screen reader, or reading its words in your own
-language. [CONTRIBUTING.md](CONTRIBUTING.md) says how, and what a change to
+language. [CONTRIBUTING.md](https://github.com/getpollbear/pollbear/blob/main/CONTRIBUTING.md) says how, and what a change to
 the code has to keep true.
 
-A security problem is reported privately. [SECURITY.md](SECURITY.md) says
+A security problem is reported privately. [SECURITY.md](https://github.com/getpollbear/pollbear/blob/main/SECURITY.md) says
 how.
 
 ## Licence
 
 PollBear is yours to use under either of
 
-- the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)), or
-- the MIT licence ([LICENSE-MIT](LICENSE-MIT)),
+- the Apache License, Version 2.0 ([LICENSE-APACHE](https://github.com/getpollbear/pollbear/blob/main/LICENSE-APACHE)), or
+- the MIT licence ([LICENSE-MIT](https://github.com/getpollbear/pollbear/blob/main/LICENSE-MIT)),
 
 whichever you prefer. Both let you ship it in an app of any kind.
 
 An app that ships PollBear also carries the few libraries PollBear is built
-with. [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) is their notice, ready
+with. [THIRD-PARTY-NOTICES.md](https://github.com/getpollbear/pollbear/blob/main/THIRD-PARTY-NOTICES.md) is their notice, ready
 to go wherever your app lists its acknowledgements.
 
 The name PollBear and the bear logo are not part of either licence.
-[TRADEMARKS.md](TRADEMARKS.md) says what they may be used for.
+[TRADEMARKS.md](https://github.com/getpollbear/pollbear/blob/main/TRADEMARKS.md) says what they may be used for.
 
 Unless you say otherwise, anything you intentionally submit to be included
 in PollBear, as defined in the Apache-2.0 licence, is licensed as above,
