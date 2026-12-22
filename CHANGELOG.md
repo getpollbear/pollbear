@@ -9,7 +9,9 @@ that is already shipped, raises the middle number.
 
 ## Not released yet
 
-Everything so far. 0.1.0 will be the first release.
+## 0.1.0
+
+The first release, on 21 December 2026.
 
 - **The card.** A native panel on macOS and Windows, pinned to the corner of
   your window, that never takes the keyboard from it.
