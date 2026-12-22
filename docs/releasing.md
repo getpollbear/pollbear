@@ -30,27 +30,29 @@ whole page before starting.
 Only the library, `pollbear`, goes there. The C interface is not published:
 nothing on crates.io could use it.
 
-1. **Take out the switch.** `crates/pollbear/Cargo.toml` has a line
-   `publish = false`, with a comment above it. Delete the line and its
-   comment, and commit.
-2. **Look at what would be sent:**
+1. **Look at what would be sent:**
 
    ```sh
    cargo package -p pollbear --list
    cargo publish -p pollbear --dry-run
    ```
 
-3. **Send it:** `cargo publish -p pollbear`. This needs a crates.io account
+2. **Send it:** `cargo publish -p pollbear`. This needs a crates.io account
    and its token (`cargo login`).
+3. **Look at the page:** [crates.io/crates/pollbear](https://crates.io/crates/pollbear).
+   Check that the pictures show and that the links open.
 
 Three things that catch people out:
 
-- **The name is only yours once the first version is up.** Until then
-  anyone can take `pollbear`.
-- **The README is what crates.io shows.** Its pictures and links are read
-  from GitHub, so they only work if the repository is public.
+- **The README is what crates.io shows,** as it was when the version was
+  sent. Its pictures and its links to files have to be full addresses:
+  crates.io looks for a plain path such as `docs/card.png` inside
+  `crates/pollbear`, where none of them are. 0.1.0 went out with plain
+  paths, and its page has no pictures.
+- **The account needs a verified email address.** Without one crates.io
+  turns the version away, after it has been built and checked.
 - **A mistake means a new version.** A version can be hidden ("yanked") but
-  never replaced.
+  never replaced, and that goes for its README too.
 
 ## The library for Swift apps
 
@@ -79,14 +81,17 @@ Three things that catch people out:
 
 ## Afterwards
 
-The guides are on the website, so these two edits are made in the
-`pollbear-web` repository, in `content/docs`:
+The guides are on the website, so these edits are made in the
+`pollbear-web` repository:
 
-- In [From Swift, and from C](https://pollbear.io/docs/swift) (`swift.md`), take out the "Not
-  yet" line under "By the repository's address".
-- In [Getting started](https://pollbear.io/docs/getting-started) (`getting-started.md`), replace
-  the `git` line with the version, and take out "It is not on crates.io
-  yet".
+- **After the first release for Swift apps:** in
+  [From Swift, and from C](https://pollbear.io/docs/swift)
+  (`content/docs/swift.md`), take out the "Not yet" line under "By the
+  repository's address".
+- **When the middle number of the version changes:** put the new one where
+  the guides name it, in [Getting started](https://pollbear.io/docs/getting-started)
+  (`content/docs/getting-started.md`) and in the dashboard's setup steps
+  (`lib/setup.ts`). They say `0.1`, which takes in every 0.1 release.
 
 ---
 
