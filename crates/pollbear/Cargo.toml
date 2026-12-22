@@ -12,9 +12,6 @@ categories = ["gui", "os::macos-apis", "os::windows-apis", "accessibility"]
 # The oldest Rust this promises to build with. CI builds it with exactly
 # that on every push, so the promise is kept or the build goes red.
 rust-version = "1.88"
-# The switch: take this line out on the day the first version is to go to
-# crates.io, and not before.
-publish = false
 
 # The card exists on macOS and Windows only, so that is where the hosted
 # docs are built, with the feature that adds the `http` module.
